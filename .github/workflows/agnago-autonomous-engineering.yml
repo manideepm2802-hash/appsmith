@@ -170,15 +170,13 @@ jobs:
               }
             }
 
-            async function fetchWithColdStartRetry(url, init, maxAttempts = 5) {
-              for (let i = 1; i <= maxAttempts; i++) {
-                try {
-                  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(60000) });
-                  if (res.status < 500 || i === maxAttempts) return res;
-                } catch (err) {
-                  if (i === maxAttempts) throw err;
-                }
-                await new Promise((r) => setTimeout(r, i * 5000));
+            let lastOidcFingerprint = "";
+            function oidcFingerprint(token) {
+              try {
+                const payload = JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"));
+                return String(payload.jti || payload.iat || token.slice(0, 24));
+              } catch {
+                return String(token || "").slice(0, 24);
               }
             }
 
@@ -189,13 +187,50 @@ jobs:
                 throw new Error("GitHub OIDC request URL/token missing. Ensure permissions.id-token is write.");
               }
               const sep = oidcUrl.includes("?") ? "&" : "?";
-              const oidcResp = await fetch(`${oidcUrl}${sep}audience=${encodeURIComponent(cpUrl)}`, {
-                headers: { Authorization: `Bearer ${oidcReqToken}` }
-              });
-              if (!oidcResp.ok) throw new Error(`OIDC fetch failed: ${oidcResp.status}`);
-              const { value } = await oidcResp.json();
-              if (typeof value !== "string" || !value) throw new Error("OIDC token was not issued.");
-              return value;
+              let lastErr = null;
+              for (let attempt = 1; attempt <= 6; attempt++) {
+                try {
+                  const oidcResp = await fetch(`${oidcUrl}${sep}audience=${encodeURIComponent(cpUrl)}`, {
+                    headers: { Authorization: `Bearer ${oidcReqToken}`, "Cache-Control": "no-store" }
+                  });
+                  if (!oidcResp.ok) throw new Error(`OIDC fetch failed: ${oidcResp.status}`);
+                  const { value } = await oidcResp.json();
+                  if (typeof value !== "string" || !value) throw new Error("OIDC token was not issued.");
+                  const fp = oidcFingerprint(value);
+                  if (fp && fp === lastOidcFingerprint) {
+                    await new Promise((r) => setTimeout(r, 750 * attempt));
+                    continue;
+                  }
+                  lastOidcFingerprint = fp;
+                  return value;
+                } catch (err) {
+                  lastErr = err;
+                  await new Promise((r) => setTimeout(r, 500 * attempt));
+                }
+              }
+              throw lastErr || new Error("OIDC token was not issued.");
+            }
+
+            async function fetchWithColdStartRetry(url, init, maxAttempts = 5) {
+              let lastRes = null;
+              for (let i = 1; i <= maxAttempts; i++) {
+                try {
+                  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(90000) });
+                  lastRes = res;
+                  if ((res.status === 401 || res.status === 403) && i < maxAttempts) {
+                    const body = await res.clone().text().catch(() => "");
+                    if (/replay|duplicate jti|OIDC/i.test(body)) {
+                      await new Promise((r) => setTimeout(r, 1000 * i));
+                      continue;
+                    }
+                  }
+                  if (res.status < 500 || i === maxAttempts) return res;
+                } catch (err) {
+                  if (i === maxAttempts) throw err;
+                }
+                await new Promise((r) => setTimeout(r, i * 5000));
+              }
+              return lastRes;
             }
 
             function writeEvidence(status, lastPatches, lastProjectResults, failureOutput, executionLogs) {
