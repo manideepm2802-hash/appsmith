@@ -52,9 +52,16 @@ jobs:
       - name: Detect repository ecosystems
         id: ecos
         run: |
-          echo "node=$(test -f package.json && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          # Monorepos (Appsmith-class): roots often lack package.json/pom.xml — search shallow.
+          has_node=no
+          if test -f package.json || test -f app/client/package.json || test -f client/package.json || test -f frontend/package.json || test -f web/package.json; then has_node=yes; fi
+          if find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' 2>/dev/null | head -1 | grep -q .; then has_node=yes; fi
+          has_java=no
+          if test -f pom.xml -o -f build.gradle -o -f build.gradle.kts || test -f app/server/pom.xml || test -f server/pom.xml; then has_java=yes; fi
+          if find . -maxdepth 4 \( -name pom.xml -o -name build.gradle -o -name build.gradle.kts \) -not -path '*/node_modules/*' 2>/dev/null | head -1 | grep -q .; then has_java=yes; fi
+          echo "node=${has_node}" >> "$GITHUB_OUTPUT"
           echo "python=$(test -f requirements.txt -o -f pyproject.toml -o -f Pipfile && echo yes || echo no)" >> "$GITHUB_OUTPUT"
-          echo "java=$(test -f pom.xml -o -f build.gradle -o -f build.gradle.kts && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          echo "java=${has_java}" >> "$GITHUB_OUTPUT"
           echo "go=$(test -f go.mod && echo yes || echo no)" >> "$GITHUB_OUTPUT"
           echo "dotnet=$(ls *.sln *.csproj 2>/dev/null | head -1 | grep -q . && echo yes || echo no)" >> "$GITHUB_OUTPUT"
           echo "rust=$(test -f Cargo.toml && echo yes || echo no)" >> "$GITHUB_OUTPUT"
