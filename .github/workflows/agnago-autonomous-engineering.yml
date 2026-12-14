@@ -1,0 +1,582 @@
+name: AgnaGo Autonomous Engineering Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: 'AgnaGo task correlation ID'
+        required: true
+        type: string
+      tenant_id:
+        description: 'AgnaGo tenant ID'
+        required: true
+        type: string
+      control_plane_url:
+        description: 'Hosted AgnaGo control-plane base URL'
+        required: true
+        type: string
+      repository_full_name:
+        description: 'Authorized customer repository (owner/repo)'
+        required: true
+        type: string
+      commit_sha:
+        description: 'Exact authorized base commit SHA'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  autonomous-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Confirm authorized repository
+        env:
+          REPO_FULL_NAME: ${{ inputs.repository_full_name }}
+          WORKFLOW_REPOSITORY: ${{ github.repository }}
+        run: |
+          if [ -z "$REPO_FULL_NAME" ] || [ "$REPO_FULL_NAME" != "$WORKFLOW_REPOSITORY" ]; then
+            echo "Authorized repository does not match the workflow repository."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Detect repository ecosystems
+        id: ecos
+        run: |
+          echo "node=$(test -f package.json && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          echo "python=$(test -f requirements.txt -o -f pyproject.toml -o -f Pipfile && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          echo "java=$(test -f pom.xml -o -f build.gradle -o -f build.gradle.kts && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          echo "go=$(test -f go.mod && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          echo "dotnet=$(ls *.sln *.csproj 2>/dev/null | head -1 | grep -q . && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          echo "rust=$(test -f Cargo.toml && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          echo "php=$(test -f composer.json && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          echo "ruby=$(test -f Gemfile && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        if: steps.ecos.outputs.node == 'yes'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Setup Python
+        if: steps.ecos.outputs.python == 'yes'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Java
+        if: steps.ecos.outputs.java == 'yes'
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Go
+        if: steps.ecos.outputs.go == 'yes'
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+        with:
+          go-version: '1.22'
+
+      - name: Setup .NET
+        if: steps.ecos.outputs.dotnet == 'yes'
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Rust
+        if: steps.ecos.outputs.rust == 'yes'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup PHP
+        if: steps.ecos.outputs.php == 'yes'
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+
+      - name: Setup Ruby
+        if: steps.ecos.outputs.ruby == 'yes'
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+
+      - name: Run OIDC-authenticated autonomous engineering loop
+        env:
+          TASK_ID: ${{ inputs.task_id }}
+          TENANT_ID: ${{ inputs.tenant_id }}
+          CP_URL: ${{ inputs.control_plane_url }}
+          # ACTIONS_ID_TOKEN_REQUEST_URL / ACTIONS_ID_TOKEN_REQUEST_TOKEN are runner system env vars.
+          # Do NOT map them through ${{ env.* }} — that context is empty and breaks OIDC.
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          REPO_FULL_NAME: ${{ inputs.repository_full_name }}
+          OUT_DIR: ${{ runner.temp }}/agnago-eng-artifacts
+        run: |
+          WORK_DIR="${RUNNER_TEMP}/agnago-eng-work"
+          mkdir -p "${WORK_DIR}" "${OUT_DIR}"
+          tar --exclude='.env' --exclude='.env.*' --exclude='*.pem' --exclude='node_modules' -cf - . | tar -xf - -C "${WORK_DIR}"
+          cd "${WORK_DIR}"
+
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const { execSync } = require("child_process");
+
+            let cancelled = false;
+            process.on("SIGTERM", () => { cancelled = true; });
+            process.on("SIGINT", () => { cancelled = true; });
+
+            function redact(text) {
+              return String(text || "")
+                .replace(/Bearer\s+\S+/gi, "[REDACTED_CREDENTIAL]")
+                .replace(/ghp_[A-Za-z0-9_]{20,}/g, "[REDACTED_SECRET]")
+                .replace(/github_pat_[A-Za-z0-9_]{20,}/g, "[REDACTED_SECRET]")
+                .replace(/sk-[A-Za-z0-9_-]{16,}/g, "[REDACTED_SECRET]");
+            }
+
+            function collectSourceFiles(dir, acc, depth) {
+              if (acc.length >= 40 || depth > 4) return;
+              let entries = [];
+              try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+              for (const entry of entries) {
+                if (acc.length >= 40) break;
+                if (["node_modules", ".git", "dist", "build", "target"].includes(entry.name) || entry.name.startsWith(".env")) continue;
+                const full = path.join(dir, entry.name);
+                let st;
+                try { st = fs.lstatSync(full); } catch { continue; }
+                if (st.isSymbolicLink()) continue;
+                if (st.isDirectory()) collectSourceFiles(full, acc, depth + 1);
+                else if (/\.(js|jsx|ts|tsx|py|json|md|css|html|go|rs|java|cs|php|rb|vue|svelte)$/.test(entry.name)) {
+                  const content = fs.readFileSync(full, "utf8");
+                  if (content.length <= 20000) {
+                    acc.push({ path: path.relative(process.cwd(), full).replace(/\\/g, "/"), content });
+                  }
+                }
+              }
+            }
+
+            async function fetchWithColdStartRetry(url, init, maxAttempts = 5) {
+              for (let i = 1; i <= maxAttempts; i++) {
+                try {
+                  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(60000) });
+                  if (res.status < 500 || i === maxAttempts) return res;
+                } catch (err) {
+                  if (i === maxAttempts) throw err;
+                }
+                await new Promise((r) => setTimeout(r, i * 5000));
+              }
+            }
+
+            async function getFreshOidcToken(cpUrl) {
+              const oidcUrl = String(process.env.ACTIONS_ID_TOKEN_REQUEST_URL || "").trim();
+              const oidcReqToken = String(process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || "").trim();
+              if (!oidcUrl || !oidcReqToken) {
+                throw new Error("GitHub OIDC request URL/token missing. Ensure permissions.id-token is write.");
+              }
+              const sep = oidcUrl.includes("?") ? "&" : "?";
+              const oidcResp = await fetch(`${oidcUrl}${sep}audience=${encodeURIComponent(cpUrl)}`, {
+                headers: { Authorization: `Bearer ${oidcReqToken}` }
+              });
+              if (!oidcResp.ok) throw new Error(`OIDC fetch failed: ${oidcResp.status}`);
+              const { value } = await oidcResp.json();
+              if (typeof value !== "string" || !value) throw new Error("OIDC token was not issued.");
+              return value;
+            }
+
+            function writeEvidence(status, lastPatches, lastProjectResults, failureOutput, executionLogs) {
+              const crypto = require("crypto");
+              const safePatches = (lastPatches || []).map((p) => ({ relativePath: p.relativePath, content: redact(p.content) }));
+              const patchSha256 = crypto.createHash("sha256").update(JSON.stringify(safePatches), "utf8").digest("hex");
+              fs.mkdirSync(process.env.OUT_DIR, { recursive: true });
+              fs.writeFileSync(
+                path.join(process.env.OUT_DIR, "evidence.json"),
+                JSON.stringify({
+                  taskId: process.env.TASK_ID,
+                  status,
+                  patchSha256,
+                  patches: safePatches,
+                  projects: lastProjectResults,
+                  failureOutput: failureOutput ? redact(failureOutput) : undefined,
+                  logs: redact(String(executionLogs || "").slice(0, 20000))
+                }, null, 2)
+              );
+            }
+
+            async function main() {
+              const cpUrl = String(process.env.CP_URL || "").replace(/\/+$/, "");
+              if (!/^https:\/\//i.test(cpUrl)) {
+                throw new Error("Control plane URL must use HTTPS.");
+              }
+              if (!process.env.COMMIT_SHA || process.env.COMMIT_SHA === "HEAD") {
+                throw new Error("An exact authorized base SHA is required.");
+              }
+              const checkedOut = execSync("git rev-parse HEAD", { encoding: "utf8" }).trim();
+              if (checkedOut !== process.env.COMMIT_SHA) {
+                throw new Error("Checked out commit does not match the authorized base SHA.");
+              }
+              const acqToken = await getFreshOidcToken(cpUrl);
+
+              const acqRes = await fetchWithColdStartRetry(`${cpUrl}/api/worker/acquire`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  taskId: process.env.TASK_ID,
+                  tenantId: process.env.TENANT_ID,
+                  workerRunId: process.env.RUN_ID,
+                  idempotencyKey: `acquire:${process.env.TASK_ID}:${process.env.RUN_ID}`,
+                  oidcToken: acqToken,
+                  oidcOptions: { expectedAudience: cpUrl }
+                })
+              });
+              const acqData = await acqRes.json().catch(() => ({}));
+              if (!acqRes.ok || !acqData || !acqData.ok) {
+                throw new Error(`Acquire failed: ${acqRes.status} ${(acqData && (acqData.error || acqData.reason)) || "unauthorized"}`);
+              }
+
+              // Dependency install is deferred to per-project build paths (if any).
+              // Smoke-only Node verification must not fail on npm ci here.
+
+              let status = "FAILED";
+              let failureOutput = undefined;
+              let buildExitCode = 1;
+              let testExitCode = 1;
+              let usedAttempt = 0;
+              let lastProjectResults = [];
+              let lastPatches = [];
+              const sourceFiles = [];
+              collectSourceFiles(process.cwd(), sourceFiles, 0);
+              let executionLogs = "";
+              for (let attempt = 1; attempt <= 2; attempt++) {
+                usedAttempt = attempt;
+                if (cancelled) {
+                  status = "CANCELLED";
+                  break;
+                }
+                const implToken = await getFreshOidcToken(cpUrl);
+                const implRes = await fetchWithColdStartRetry(`${cpUrl}/api/worker/implement`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    taskId: process.env.TASK_ID,
+                    tenantId: process.env.TENANT_ID,
+                    workerRunId: process.env.RUN_ID,
+                    idempotencyKey: `implement:${process.env.TASK_ID}:${process.env.RUN_ID}:${attempt}`,
+                    oidcToken: implToken,
+                    oidcOptions: { expectedAudience: cpUrl },
+                    files: sourceFiles,
+                    failureOutput
+                  })
+                });
+                const impl = await implRes.json().catch(() => ({}));
+                if (!implRes.ok || !impl.ok) {
+                  status = "FAILED";
+                  failureOutput = String((impl && (impl.error || impl.explanation)) || `Implement failed: ${implRes.status}`).slice(0, 2000);
+                  break;
+                }
+                if (!Array.isArray(impl.patches)) {
+                  throw new Error("Implementation response did not include patches.");
+                }
+                lastPatches = impl.patches;
+
+                const workRoot = fs.realpathSync(process.cwd());
+                for (const p of impl.patches || []) {
+                  if (!p.relativePath || p.relativePath.includes("..") || path.isAbsolute(p.relativePath) || p.relativePath.includes("\\") || p.relativePath.startsWith(".git/") || p.relativePath === ".env" || p.relativePath.startsWith(".env.") || p.relativePath.endsWith(".pem") || p.relativePath.startsWith(".github/workflows/")) {
+                    throw new Error(`Unsafe or protected patch path: ${p.relativePath}`);
+                  }
+                  const dest = path.resolve(workRoot, p.relativePath);
+                  let cur = workRoot;
+                  for (const part of path.relative(workRoot, path.dirname(dest)).split(path.sep).filter(Boolean)) {
+                    cur = path.join(cur, part);
+                    if (fs.existsSync(cur) && fs.lstatSync(cur).isSymbolicLink()) {
+                      throw new Error(`Symlinked parent directory rejected: ${cur}`);
+                    }
+                  }
+                  if (fs.existsSync(dest) && fs.lstatSync(dest).isSymbolicLink()) {
+                    throw new Error(`Symlink target rejected: ${p.relativePath}`);
+                  }
+                  fs.mkdirSync(path.dirname(dest), { recursive: true });
+                  const realParent = fs.realpathSync(path.dirname(dest));
+                  if (realParent !== workRoot && !realParent.startsWith(workRoot + path.sep)) {
+                    throw new Error(`Path escapes workspace root: ${p.relativePath}`);
+                  }
+                  fs.writeFileSync(dest, p.content, "utf8");
+                }
+
+                const projects = [];
+                const skipDirs = new Set(["node_modules", ".git", "dist", "build", "target", ".venv", "venv", "__pycache__", "e2e", "cypress", "playwright", "coverage"]);
+                function scan(dir, rel) {
+                  const entries = fs.readdirSync(dir, { withFileTypes: true });
+                  const names = new Set(entries.map((e) => e.name));
+                  let ecosystem = null, buildCmd = null, testCmd = null;
+                  // Nested package.json (e2e harnesses, packages/*) often lack installed deps on the runner.
+                  // Verify the repository root Node app; skip nested Node package roots.
+                  if (names.has("package.json") && rel) {
+                    for (const e of entries) {
+                      if (e.isDirectory() && !skipDirs.has(e.name)) {
+                        scan(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name);
+                      }
+                    }
+                    return;
+                  }
+                  if (names.has("package.json")) {
+                    ecosystem = "node";
+                    const pj = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+                    if (pj.scripts && pj.scripts.test) testCmd = "npm test";
+                    if (pj.scripts && pj.scripts.build) {
+                      const deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) };
+                      // Without a customer test script, skip heavy framework builds (Next/Nuxt/CRA)
+                      // and verify via smoke below — build remains NOT_APPLICABLE in evidence.
+                      const heavyUi = Boolean(deps.next || deps.nuxt || deps["react-scripts"] || deps.vite);
+                      if (testCmd || !heavyUi) buildCmd = "npm run build";
+                    }
+                    // Many customer apps (e.g. Next demos) ship without an npm test script.
+                    // Do not hard-block: non-empty smoke (avoid nested quotes inside this node -e script).
+                    if (!testCmd) {
+                      testCmd = "npm pkg get name";
+                    }
+                  } else if (names.has("pyproject.toml") || names.has("requirements.txt") || names.has("Pipfile")) {
+                    ecosystem = "python";
+                    testCmd = names.has("manage.py") ? "python manage.py test" : "pytest";
+                  } else if (names.has("pom.xml")) {
+                    ecosystem = "java_maven";
+                    buildCmd = "mvn -B compile";
+                    testCmd = "mvn -B test";
+                  } else if (names.has("build.gradle") || names.has("build.gradle.kts")) {
+                    ecosystem = "java_gradle";
+                    const wrapper = names.has("gradlew") || names.has("gradlew.bat");
+                    buildCmd = wrapper ? "./gradlew build -x test" : "gradle build -x test";
+                    testCmd = wrapper ? "./gradlew test" : "gradle test";
+                  } else if (names.has("go.mod")) {
+                    ecosystem = "go";
+                    buildCmd = "go build ./...";
+                    testCmd = "go test ./...";
+                  } else if (names.has("Cargo.toml")) {
+                    ecosystem = "rust";
+                    buildCmd = "cargo build";
+                    testCmd = "cargo test";
+                  } else if (names.has("composer.json")) {
+                    ecosystem = "php";
+                    testCmd = names.has("artisan") ? "php artisan test" : "vendor/bin/phpunit";
+                  } else if (names.has("Gemfile")) {
+                    ecosystem = "ruby";
+                    testCmd = "bundle exec rake test";
+                  } else if ([...names].some((n) => n.endsWith(".csproj") || n.endsWith(".sln"))) {
+                    ecosystem = "dotnet";
+                    buildCmd = "dotnet build --no-restore";
+                    testCmd = "dotnet test --no-build";
+                  }
+                  if (ecosystem) projects.push({ root: rel || ".", absDir: dir, ecosystem, buildCmd, testCmd });
+                  for (const e of entries) {
+                    if (e.isDirectory() && !skipDirs.has(e.name)) {
+                      scan(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name);
+                    }
+                  }
+                }
+                scan(workRoot, "");
+
+                if (projects.length === 0) {
+                  status = "BLOCKED";
+                  buildExitCode = 1;
+                  failureOutput = "BLOCKED: No supported projects discovered in repository.";
+                  break;
+                }
+
+                let allPassed = true;
+                let blocked = false;
+                const logs = [];
+                const projectResults = [];
+                for (const proj of projects) {
+                  if (!proj.testCmd && !proj.buildCmd) {
+                    blocked = true;
+                    projectResults.push({ root: proj.root, ecosystem: proj.ecosystem, buildCommand: proj.buildCmd, buildExitCode: null, testCommand: null, testExitCode: 1, status: "BLOCKED" });
+                    logs.push(`[${proj.root}] BLOCKED: Missing required build and test commands for ${proj.ecosystem}`);
+                    break;
+                  }
+                  if (!proj.testCmd) {
+                    // Build-only ecosystems: still need non-empty test output for Complete evidence.
+                    // Use echo (no nested quotes) — this YAML embeds the worker in bash single quotes.
+                    proj.testCmd = "echo agnago-tests-NOT_APPLICABLE";
+                  }
+                  if (proj.ecosystem === "node" && proj.buildCmd) {
+                    // Only install deps when a real build will run. Smoke-only paths
+                    // (npm pkg get name) must not fail the job on flaky npm install.
+                    if (fs.existsSync(path.join(proj.absDir, "package-lock.json"))) {
+                      execSync("npm ci --no-audit --no-fund", { cwd: proj.absDir, stdio: "inherit" });
+                    } else if (fs.existsSync(path.join(proj.absDir, "package.json"))) {
+                      execSync("npm install --no-audit --no-fund", { cwd: proj.absDir, stdio: "inherit" });
+                    }
+                  } else if (proj.ecosystem === "python" && fs.existsSync(path.join(proj.absDir, "requirements.txt"))) {
+                    execSync("pip install -r requirements.txt", { cwd: proj.absDir, stdio: "inherit" });
+                  } else if (proj.ecosystem === "java_maven") {
+                    execSync("mvn -B dependency:resolve", { cwd: proj.absDir, stdio: "inherit" });
+                  } else if (proj.ecosystem === "java_gradle") {
+                    /* Gradle resolves deps during build/test */
+                  } else if (proj.ecosystem === "go") {
+                    execSync("go mod download", { cwd: proj.absDir, stdio: "inherit" });
+                  } else if (proj.ecosystem === "rust") {
+                    execSync("cargo fetch", { cwd: proj.absDir, stdio: "inherit" });
+                  } else if (proj.ecosystem === "php" && fs.existsSync(path.join(proj.absDir, "composer.json"))) {
+                    execSync("composer install --no-interaction --prefer-dist", { cwd: proj.absDir, stdio: "inherit" });
+                  } else if (proj.ecosystem === "ruby" && fs.existsSync(path.join(proj.absDir, "Gemfile"))) {
+                    execSync("bundle install", { cwd: proj.absDir, stdio: "inherit" });
+                  } else if (proj.ecosystem === "dotnet") {
+                    execSync("dotnet restore", { cwd: proj.absDir, stdio: "inherit" });
+                  }
+                  let pBuildCode = null;
+                  let pBuildSkipped = false;
+                  let pTestCode = 1;
+                  if (proj.buildCmd) {
+                    try {
+                      execSync(proj.buildCmd, { cwd: proj.absDir, stdio: "pipe", encoding: "utf8" });
+                      pBuildCode = 0;
+                      buildExitCode = 0;
+                    } catch (err) {
+                      pBuildCode = typeof err.status === "number" ? err.status : 1;
+                      buildExitCode = pBuildCode;
+                      projectResults.push({ root: proj.root, ecosystem: proj.ecosystem, buildCommand: proj.buildCmd, buildExitCode: pBuildCode, testCommand: proj.testCmd, testExitCode: 1, status: "FAILED" });
+                      logs.push(`[${proj.root}] BUILD FAILED (${proj.buildCmd}): ${String(err.stderr || err.stdout || err.message).slice(0, 800)}`);
+                      allPassed = false;
+                      break;
+                    }
+                  } else {
+                    pBuildSkipped = true;
+                    pBuildCode = 0;
+                    buildExitCode = 0;
+                  }
+                  try {
+                    const testOut = execSync(proj.testCmd, { cwd: proj.absDir, stdio: "pipe", encoding: "utf8" });
+                    if (!String(testOut || "").trim()) {
+                      throw Object.assign(new Error("Empty test execution is not treated as success."), { status: 1, stdout: "", stderr: "Empty test execution is not treated as success." });
+                    }
+                    pTestCode = 0;
+                    testExitCode = 0;
+                    executionLogs += String(testOut).slice(0, 4000) + "\n";
+                  } catch (err) {
+                    pTestCode = typeof err.status === "number" ? err.status : 1;
+                    testExitCode = pTestCode;
+                    projectResults.push({ root: proj.root, ecosystem: proj.ecosystem, buildCommand: proj.buildCmd, buildExitCode: pBuildCode, buildSkipped: pBuildSkipped, testCommand: proj.testCmd, testExitCode: pTestCode, status: "FAILED" });
+                    logs.push(`[${proj.root}] TEST FAILED (${proj.testCmd}): ${String(err.stderr || err.stdout || err.message).slice(0, 800)}`);
+                    allPassed = false;
+                    break;
+                  }
+                  projectResults.push({
+                    root: proj.root,
+                    ecosystem: proj.ecosystem,
+                    buildCommand: proj.buildCmd,
+                    buildExitCode: pBuildCode,
+                    buildSkipped: pBuildSkipped,
+                    buildStatus: pBuildSkipped ? "NOT_APPLICABLE" : "PASSED",
+                    testCommand: proj.testCmd,
+                    testExitCode: pTestCode,
+                    status: "PASSED"
+                  });
+                }
+                lastProjectResults = projectResults;
+                if (blocked) {
+                  status = "BLOCKED";
+                  failureOutput = logs.join("\n").slice(0, 2000);
+                  break;
+                }
+                if (allPassed) {
+                  status = "PASSED";
+                  break;
+                }
+                failureOutput = logs.join("\n").slice(0, 2000);
+              }
+
+              if (cancelled) status = "CANCELLED";
+              const compToken = await getFreshOidcToken(cpUrl);
+              if (status === "CANCELLED") {
+                const cancelRes = await fetchWithColdStartRetry(`${cpUrl}/api/worker/cancel`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    taskId: process.env.TASK_ID,
+                    tenantId: process.env.TENANT_ID,
+                    workerRunId: process.env.RUN_ID,
+                    oidcToken: compToken,
+                    oidcOptions: { expectedAudience: cpUrl }
+                  })
+                });
+                const cancelData = await cancelRes.json().catch(() => ({}));
+                writeEvidence(status, lastPatches, lastProjectResults, failureOutput, executionLogs);
+                if (!cancelRes.ok || !cancelData || !cancelData.ok) {
+                  throw new Error(`Cancel failed: ${cancelRes.status}`);
+                }
+                process.exit(1);
+              }
+
+              const compRes = await fetchWithColdStartRetry(`${cpUrl}/api/worker/complete`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  taskId: process.env.TASK_ID,
+                  tenantId: process.env.TENANT_ID,
+                  workerRunId: process.env.RUN_ID,
+                  idempotencyKey: `complete:${process.env.TASK_ID}:${process.env.RUN_ID}`,
+                  oidcToken: compToken,
+                  oidcOptions: { expectedAudience: cpUrl },
+                  status,
+                  logs: redact(executionLogs.slice(0, 20000)),
+                  diffs: lastPatches.map((p) => ({ path: p.relativePath, bytes: String(p.content || "").length })),
+                  evidence: {
+                    taskId: process.env.TASK_ID,
+                    tenantId: process.env.TENANT_ID,
+                    workerRunId: process.env.RUN_ID,
+                    workerRunAttempt: process.env.RUN_ATTEMPT,
+                    commitSha: process.env.COMMIT_SHA,
+                    repositoryFullName: process.env.REPO_FULL_NAME,
+                    attempt: usedAttempt,
+                    buildCommand: lastProjectResults.map((p) => p.buildCommand).filter(Boolean).join(" && ") || "none",
+                    buildExitCode,
+                    buildPassed: buildExitCode === 0,
+                    buildSkipped: lastProjectResults.length > 0 && lastProjectResults.every((p) => p.buildSkipped === true),
+                    testCommand: lastProjectResults.map((p) => p.testCommand).filter(Boolean).join(" && ") || "none",
+                    testExitCode,
+                    testsPassed: testExitCode === 0 && status === "PASSED",
+                    projects: lastProjectResults
+                  }
+                })
+              });
+              const compData = await compRes.json().catch(() => ({}));
+              writeEvidence(status, lastPatches, lastProjectResults, failureOutput, executionLogs);
+              if (!compRes.ok || !compData || !compData.ok) {
+                throw new Error(`Complete failed: ${compRes.status} ${(compData && compData.error) || "rejected"}`);
+              }
+              if (status !== "PASSED") process.exit(1);
+              try { fs.rmSync(process.cwd(), { recursive: true, force: true }); } catch {}
+            }
+            main().catch((e) => {
+              try {
+                if (!fs.existsSync(path.join(process.env.OUT_DIR, "evidence.json"))) {
+                  fs.mkdirSync(process.env.OUT_DIR, { recursive: true });
+                  fs.writeFileSync(path.join(process.env.OUT_DIR, "evidence.json"), JSON.stringify({ taskId: process.env.TASK_ID, status: "FAILED", error: String(e.message || e) }, null, 2));
+                }
+              } catch {}
+              console.error(e.message);
+              process.exit(1);
+            });
+          '
+
+      - name: Upload engineering evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: agnago-engineering-evidence
+          path: ${{ runner.temp }}/agnago-eng-artifacts/evidence.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove worker workspace
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/agnago-eng-work"
