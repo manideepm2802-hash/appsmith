@@ -295,6 +295,43 @@ jobs:
               let lastPatches = [];
               const sourceFiles = [];
               collectSourceFiles(process.cwd(), sourceFiles, 0);
+              // Prefer files matching requirement keywords (CSV/export/etc.) in huge monorepos.
+              try {
+                const reqText = String((acqData && (acqData.taskDescription || acqData.task || acqData.requirement)) || "");
+                const words = reqText.toLowerCase().match(/[a-z]{3,}/g) || [];
+                const hot = new Set(words.filter((w) => ["csv","export","import","table","quote","comma","escape","download","spreadsheet","excel"].includes(w)));
+                if (hot.size) {
+                  const hits = [];
+                  function walk(dir, depth) {
+                    if (hits.length >= 20 || depth > 6) return;
+                    let entries = [];
+                    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+                    for (const entry of entries) {
+                      if (hits.length >= 20) break;
+                      if (["node_modules",".git","dist","build","target",".idea",".mvn"].includes(entry.name)) continue;
+                      const full = path.join(dir, entry.name);
+                      let st; try { st = fs.lstatSync(full); } catch { continue; }
+                      if (st.isSymbolicLink()) continue;
+                      const rel = path.relative(process.cwd(), full).replace(/\\/g, "/");
+                      if (st.isDirectory()) walk(full, depth + 1);
+                      else if (/\.(js|jsx|ts|tsx|java|py|go|cs|php|rb)$/i.test(entry.name)) {
+                        const low = (rel + " " + entry.name).toLowerCase();
+                        if ([...hot].some((h) => low.includes(h))) {
+                          const content = fs.readFileSync(full, "utf8");
+                          if (content.length <= 30000) hits.push({ path: rel, content });
+                        }
+                      }
+                    }
+                  }
+                  walk(process.cwd(), 0);
+                  if (hits.length) {
+                    const byPath = new Map(sourceFiles.map((f) => [f.path, f]));
+                    for (const h of hits) byPath.set(h.path, h);
+                    sourceFiles.length = 0;
+                    sourceFiles.push(...hits, ...[...byPath.values()].filter((f) => !hits.some((h) => h.path === f.path)).slice(0, 24));
+                  }
+                }
+              } catch {}
               let executionLogs = "";
               for (let attempt = 1; attempt <= 2; attempt++) {
                 usedAttempt = attempt;
