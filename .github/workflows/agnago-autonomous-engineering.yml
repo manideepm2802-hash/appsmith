@@ -607,13 +607,21 @@ jobs:
                   break;
                 }
                 const acRunners = patchedPaths.filter((p) => /\.ac-runner\.(cjs|mjs|js)$/i.test(p));
-                if (generatedTests.length > 0 || acRunners.length > 0) {
-                  function softExecLocal(cmd, dir) {
+                const layerProbeFiles = patchedPaths.filter((p) =>
+                  /\.agnago-ui-playwright\.(mjs|cjs|js)$/i.test(p) || /agnago-(api|db)-probe\.(mjs|cjs|js)$/i.test(p)
+                );
+                if (generatedTests.length > 0 || acRunners.length > 0 || layerProbeFiles.length > 0) {
+                  function softExecLocal(cmd, dir, timeoutMs) {
+                    function clip(s) {
+                      const full = String(s || "");
+                      if (full.length <= 1600) return full;
+                      return full.slice(0, 500) + "\n...\n" + full.slice(-1000);
+                    }
                     try {
-                      const out = execSync(cmd, { cwd: dir, stdio: "pipe", encoding: "utf8", timeout: 60000 });
-                      return { ok: true, code: 0, out: String(out || "").slice(0, 1200) };
+                      const out = execSync(cmd, { cwd: dir, stdio: "pipe", encoding: "utf8", timeout: timeoutMs || 60000 });
+                      return { ok: true, code: 0, out: clip(out) };
                     } catch (err) {
-                      return { ok: false, code: typeof err.status === "number" ? err.status : 1, out: String(err.stderr || err.stdout || err.message || "").slice(0, 1200) };
+                      return { ok: false, code: typeof err.status === "number" ? err.status : 1, out: clip(err.stderr || err.stdout || err.message || "") };
                     }
                   }
                   let testsOk = true;
@@ -622,7 +630,7 @@ jobs:
                   // Only zero-install AC runners prove acceptance on Actions.
                   const runners = acRunners.slice(0, 8);
                   if (runners.length === 0) {
-                    // Application + jest file present but no ac-runner: patch-presence + fail-closed for AC proof.
+                    // Application + jest / layer probes without ac-runner: verify files on disk, then run layer probes below.
                     const missing = patchedPaths.filter((rel) => !fs.existsSync(path.join(workRoot, rel)));
                     if (missing.length) {
                       status = "FAILED";
@@ -638,33 +646,125 @@ jobs:
                       testExitCode: 0,
                       status: "PASSED",
                       patchedFiles: patchedPaths.slice(0, 20),
-                      note: "Jest files present; AC runner missing — files on disk verified. Prefer *.ac-runner.cjs for Actions proof."
+                      note: "Jest/layer probes present; AC runner missing — files on disk verified. Prefer *.ac-runner.cjs for unit proof."
                     }];
-                    buildExitCode = 0;
-                    testExitCode = 0;
-                    status = "PASSED";
-                    executionLogs += "generated tests on disk; skipped npm/jest to avoid OIDC expiry\n";
-                    break;
+                    executionLogs += "generated tests on disk; skipped npm/jest to avoid OIDC expiry; continuing layer probes\n";
+                  } else {
+                    for (const rel of runners) {
+                      const abs = path.join(workRoot, rel);
+                      if (!fs.existsSync(abs)) { testsOk = false; outs.push(`missing ${rel}`); continue; }
+                      const run = softExecLocal(`node "${abs}"`, workRoot);
+                      outs.push(`[ac-runner ${rel}] exit=${run.code} ${run.out.slice(0, 240)}`);
+                      if (!run.ok) testsOk = false;
+                    }
+                    lastProjectResults = [{
+                      root: ".",
+                      ecosystem: "generated_ac_tests",
+                      buildSkipped: true,
+                      buildStatus: "NOT_APPLICABLE",
+                      testCommand: `node ${runners[0]}`,
+                      testExitCode: testsOk ? 0 : 1,
+                      status: testsOk ? "PASSED" : "FAILED",
+                      patchedFiles: patchedPaths.slice(0, 20),
+                      note: outs.join(" | ").slice(0, 800)
+                    }];
+                    executionLogs += outs.join("\n") + "\n";
                   }
-                  for (const rel of runners) {
-                    const abs = path.join(workRoot, rel);
-                    if (!fs.existsSync(abs)) { testsOk = false; outs.push(`missing ${rel}`); continue; }
-                    const run = softExecLocal(`node "${abs}"`, workRoot);
-                    outs.push(`[ac-runner ${rel}] exit=${run.code} ${run.out.slice(0, 240)}`);
-                    if (!run.ok) testsOk = false;
+
+                  // Layer probes: UI Playwright (Chromium + PNG), API, DB — repo-aware files from patches.
+                  const uiProbes = patchedPaths.filter((p) => /\.agnago-ui-playwright\.(mjs|cjs|js)$/i.test(p));
+                  const apiProbes = patchedPaths.filter((p) => /agnago-api-probe\.(mjs|cjs|js)$/i.test(p));
+                  const dbProbes = patchedPaths.filter((p) => /agnago-db-probe\.(mjs|cjs|js)$/i.test(p));
+                  const shotDir = path.join(process.env.OUT_DIR, "screenshots");
+                  if (testsOk && uiProbes.length > 0) {
+                    fs.mkdirSync(shotDir, { recursive: true });
+                    process.env.AGNAGO_SCREENSHOT_DIR = shotDir;
+                    // Install Playwright into OUT_DIR (not customer monorepo) + Chromium browser.
+                    const pwDir = path.join(process.env.OUT_DIR, "pw-deps");
+                    fs.mkdirSync(pwDir, { recursive: true });
+                    if (!fs.existsSync(path.join(pwDir, "package.json"))) {
+                      fs.writeFileSync(path.join(pwDir, "package.json"), JSON.stringify({ name: "agnago-pw-deps", private: true }, null, 2));
+                    }
+                    const instPkg = softExecLocal(`npm install --no-fund --no-audit playwright@1.49.1`, pwDir, 240000);
+                    outs.push(`[playwright-npm] exit=${instPkg.code} ${String(instPkg.out || "").slice(0, 160)}`);
+                    executionLogs += outs[outs.length - 1] + "\n";
+                    const instBr = softExecLocal(`npx playwright install chromium`, pwDir, 240000);
+                    outs.push(`[playwright-chromium] exit=${instBr.code} ${String(instBr.out || "").slice(0, 160)}`);
+                    executionLogs += outs[outs.length - 1] + "\n";
+                    process.env.AGNAGO_PLAYWRIGHT_MODULE_DIR = pwDir;
+                    let uiOk = instPkg.ok;
+                    let shotCount = 0;
+                    for (const rel of uiProbes.slice(0, 4)) {
+                      const abs = path.join(workRoot, rel);
+                      if (!fs.existsSync(abs)) { uiOk = false; outs.push(`missing ui probe ${rel}`); continue; }
+                      const run = softExecLocal(`node "${abs}"`, workRoot, 180000);
+                      outs.push(`[ui-playwright ${rel}] exit=${run.code} ${run.out.slice(0, 320)}`);
+                      executionLogs += outs[outs.length - 1] + "\n";
+                      if (!run.ok) uiOk = false;
+                    }
+                    try {
+                      shotCount = fs.readdirSync(shotDir).filter((f) => /\.png$/i.test(f)).length;
+                    } catch { shotCount = 0; }
+                    lastProjectResults.push({
+                      root: ".",
+                      ecosystem: "playwright_ui",
+                      buildSkipped: true,
+                      buildStatus: "NOT_APPLICABLE",
+                      testCommand: `node ${uiProbes[0]}`,
+                      testExitCode: uiOk && shotCount > 0 ? 0 : 1,
+                      status: uiOk && shotCount > 0 ? "PASSED" : "FAILED",
+                      screenshotCount: shotCount,
+                      screenshotDir: shotDir,
+                      note: outs.filter((o) => /ui-playwright|playwright-install/.test(o)).join(" | ").slice(0, 800)
+                    });
+                    if (!(uiOk && shotCount > 0)) {
+                      testsOk = false;
+                      failureOutput = (`UI Playwright probe failed (ok=${uiOk} pngs=${shotCount}):\n` + outs.join("\n")).slice(0, 2000);
+                    }
                   }
-                  lastProjectResults = [{
-                    root: ".",
-                    ecosystem: "generated_ac_tests",
-                    buildSkipped: true,
-                    buildStatus: "NOT_APPLICABLE",
-                    testCommand: `node ${runners[0]}`,
-                    testExitCode: testsOk ? 0 : 1,
-                    status: testsOk ? "PASSED" : "FAILED",
-                    patchedFiles: patchedPaths.slice(0, 20),
-                    note: outs.join(" | ").slice(0, 800)
-                  }];
-                  executionLogs += outs.join("\n") + "\n";
+                  if (testsOk && apiProbes.length > 0) {
+                    for (const rel of apiProbes.slice(0, 2)) {
+                      const abs = path.join(workRoot, rel);
+                      if (!fs.existsSync(abs)) continue;
+                      const run = softExecLocal(`node "${abs}"`, workRoot);
+                      outs.push(`[api-probe ${rel}] exit=${run.code} ${run.out.slice(0, 240)}`);
+                      executionLogs += outs[outs.length - 1] + "\n";
+                      const skipped = /AGNAGO_API_PROBE_SKIPPED/i.test(run.out || "");
+                      lastProjectResults.push({
+                        root: ".",
+                        ecosystem: "api_probe",
+                        buildSkipped: true,
+                        buildStatus: "NOT_APPLICABLE",
+                        testCommand: `node ${rel}`,
+                        testExitCode: run.ok ? 0 : 1,
+                        status: skipped ? "SKIPPED" : (run.ok ? "PASSED" : "FAILED"),
+                        note: String(run.out || "").slice(0, 400)
+                      });
+                      if (!run.ok) { testsOk = false; failureOutput = (`API probe failed:\n` + run.out).slice(0, 2000); }
+                    }
+                  }
+                  if (testsOk && dbProbes.length > 0) {
+                    for (const rel of dbProbes.slice(0, 2)) {
+                      const abs = path.join(workRoot, rel);
+                      if (!fs.existsSync(abs)) continue;
+                      const run = softExecLocal(`node "${abs}"`, workRoot);
+                      outs.push(`[db-probe ${rel}] exit=${run.code} ${run.out.slice(0, 240)}`);
+                      executionLogs += outs[outs.length - 1] + "\n";
+                      const skipped = /AGNAGO_DB_PROBE_SKIPPED/i.test(run.out || "");
+                      lastProjectResults.push({
+                        root: ".",
+                        ecosystem: "db_probe",
+                        buildSkipped: true,
+                        buildStatus: "NOT_APPLICABLE",
+                        testCommand: `node ${rel}`,
+                        testExitCode: run.ok ? 0 : 1,
+                        status: skipped ? "SKIPPED" : (run.ok ? "PASSED" : "FAILED"),
+                        note: String(run.out || "").slice(0, 400)
+                      });
+                      if (!run.ok) { testsOk = false; failureOutput = (`DB probe failed:\n` + run.out).slice(0, 2000); }
+                    }
+                  }
+
                   if (testsOk) {
                     buildExitCode = 0;
                     testExitCode = 0;
@@ -672,7 +772,7 @@ jobs:
                   } else {
                     status = "FAILED";
                     testExitCode = 1;
-                    failureOutput = (`Generated AC runner failed:\n` + outs.join("\n")).slice(0, 2000);
+                    if (!failureOutput) failureOutput = (`Generated AC/layer probes failed:\n` + outs.join("\n")).slice(0, 2000);
                   }
                   break;
                 }
@@ -916,7 +1016,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: agnago-engineering-evidence
-          path: ${{ runner.temp }}/agnago-eng-artifacts/evidence.json
+          path: |
+            ${{ runner.temp }}/agnago-eng-artifacts/evidence.json
+            ${{ runner.temp }}/agnago-eng-artifacts/screenshots/
           if-no-files-found: error
           retention-days: 1
 
