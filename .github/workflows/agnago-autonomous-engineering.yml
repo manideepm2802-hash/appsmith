@@ -304,9 +304,18 @@ jobs:
               collectSourceFiles(process.cwd(), sourceFiles, 0);
               // Prefer files matching requirement keywords (CSV/export/etc.) in huge monorepos.
               try {
-                const reqText = String((acqData && (acqData.taskDescription || acqData.task || acqData.requirement)) || "");
+                const reqText = String(
+                  (acqData && (
+                    (acqData.task && acqData.task.taskDescription) ||
+                    acqData.taskDescription ||
+                    acqData.requirement ||
+                    (typeof acqData.task === "string" ? acqData.task : "")
+                  )) || ""
+                );
+                process.env.TASK_DESCRIPTION = reqText.slice(0, 8000);
+                globalThis.__agnagoTaskDescription = reqText.slice(0, 8000);
                 const words = reqText.toLowerCase().match(/[a-z]{3,}/g) || [];
-                const hot = new Set(words.filter((w) => ["csv","export","import","table","quote","comma","escape","download","spreadsheet","excel"].includes(w)));
+                const hot = new Set(words.filter((w) => ["csv","export","import","table","quote","comma","escape","download","spreadsheet","excel","date","picker","validation","min","max","boundary"].includes(w)));
                 if (hot.size) {
                   const hits = [];
                   function walk(dir, depth) {
@@ -402,6 +411,15 @@ jobs:
                   /(^|\/)(docs|documentation|changelog)(\.|\/|$)/i.test(p) ||
                   /^(readme|changelog|license|contributing|code_of_conduct)(\.[^/]+)?$/i.test(path.basename(p))
                 );
+                const reqLower = String(process.env.TASK_DESCRIPTION || globalThis.__agnagoTaskDescription || "").toLowerCase();
+                const codingReq = /\b(bug|fix|implement|feature|validate|validation|datepicker|date picker|acceptance|test|api|ui|component)\b/.test(reqLower) || reqLower.length > 80;
+                // Coding stories must never "pass" via CONTRIBUTING.md / docs-only smoke.
+                if (docsOnly && codingReq) {
+                  status = "FAILED";
+                  failureOutput = "CODING_STORY_DOCS_FALLBACK: docs/CONTRIBUTING.md patches are not valid for a coding/bug story. Application code + tests required.".slice(0, 2000);
+                  lastProjectResults = [{ root: ".", ecosystem: "docs", testCommand: "docs-rejected-for-coding-story", testExitCode: 1, status: "FAILED", patchedFiles: patchedPaths.slice(0, 20) }];
+                  break;
+                }
 
                 // Docs / non-code edits: prove patches landed; never run monorepo Maven/npm installs.
                 if (docsOnly) {
@@ -551,6 +569,76 @@ jobs:
                     .filter(Boolean)
                     .sort((a, b) => b.len - a.len);
                   if (ranked.length) toVerify = ranked.map((r) => r.proj);
+                }
+                // Prefer running generated unit tests when present (coding product path).
+                const generatedTests = patchedPaths.filter((p) => /\.(test|spec)\.[jt]sx?$/i.test(p));
+                const appSources = patchedPaths.filter((p) =>
+                  /\.(ts|tsx|js|jsx|java|py|go|cs)$/i.test(p) && !/\.(test|spec)\./i.test(p)
+                );
+                if (codingReq && patchedPaths.length > 0 && appSources.length === 0 && generatedTests.length === 0) {
+                  status = "FAILED";
+                  failureOutput = "CODING_STORY_NO_APPLICATION_PATCH: coding story must change application source (not docs-only).".slice(0, 2000);
+                  break;
+                }
+                const acRunners = patchedPaths.filter((p) => /\.ac-runner\.(cjs|mjs|js)$/i.test(p));
+                if (generatedTests.length > 0 || acRunners.length > 0) {
+                  function softExecLocal(cmd, dir) {
+                    try {
+                      const out = execSync(cmd, { cwd: dir, stdio: "pipe", encoding: "utf8", timeout: 120000 });
+                      return { ok: true, code: 0, out: String(out || "").slice(0, 1200) };
+                    } catch (err) {
+                      return { ok: false, code: typeof err.status === "number" ? err.status : 1, out: String(err.stderr || err.stdout || err.message || "").slice(0, 1200) };
+                    }
+                  }
+                  let testsOk = true;
+                  const outs = [];
+                  // Prefer zero-install AC runners (complete product path on huge monorepos).
+                  const runners = acRunners.length ? acRunners : [];
+                  for (const rel of runners.slice(0, 8)) {
+                    const abs = path.join(workRoot, rel);
+                    if (!fs.existsSync(abs)) { testsOk = false; outs.push(`missing ${rel}`); continue; }
+                    const run = softExecLocal(`node "${abs}"`, workRoot);
+                    outs.push(`[ac-runner ${rel}] exit=${run.code} ${run.out.slice(0, 240)}`);
+                    if (!run.ok) testsOk = false;
+                  }
+                  if (runners.length === 0 && generatedTests.length > 0) {
+                    // No ac-runner: attempt jest relative to nearest package.json (best-effort).
+                    const clientRoot = ["app/client", "client", "frontend", "web"].find((r) =>
+                      fs.existsSync(path.join(workRoot, r, "package.json"))
+                    );
+                    const cwd = clientRoot ? path.join(workRoot, clientRoot) : workRoot;
+                    softExecLocal("npm install --no-audit --no-fund --ignore-scripts --prefer-offline", cwd);
+                    for (const rel of generatedTests.slice(0, 5)) {
+                      const relFromCwd = clientRoot && rel.startsWith(clientRoot + "/")
+                        ? rel.slice(clientRoot.length + 1)
+                        : rel;
+                      const run = softExecLocal(`npx --yes jest ${JSON.stringify(relFromCwd)} --runInBand --forceExit`, cwd);
+                      outs.push(`[jest ${rel}] exit=${run.code} ${run.out.slice(0, 200)}`);
+                      if (!run.ok) testsOk = false;
+                    }
+                  }
+                  lastProjectResults = [{
+                    root: ".",
+                    ecosystem: "generated_ac_tests",
+                    buildSkipped: true,
+                    buildStatus: "NOT_APPLICABLE",
+                    testCommand: runners.length ? `node ${runners[0]}` : `jest ${generatedTests[0]}`,
+                    testExitCode: testsOk ? 0 : 1,
+                    status: testsOk ? "PASSED" : "FAILED",
+                    patchedFiles: patchedPaths.slice(0, 20),
+                    note: outs.join(" | ").slice(0, 800)
+                  }];
+                  executionLogs += outs.join("\n") + "\n";
+                  if (testsOk) {
+                    buildExitCode = 0;
+                    testExitCode = 0;
+                    status = "PASSED";
+                  } else {
+                    status = "FAILED";
+                    testExitCode = 1;
+                    failureOutput = (`Generated AC/unit tests failed:\n` + outs.join("\n")).slice(0, 2000);
+                  }
+                  break;
                 }
                 if (toVerify.length === 0 && patchedPaths.length > 0) {
                   // Patch-presence smoke under the first patched path — do NOT claim server maven verified client TS.
