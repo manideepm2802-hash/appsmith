@@ -1,0 +1,363 @@
+# AgnaGo Self-Contained Verification Workflow
+# Traceable to published reusable workflow SHA: 714a1c3d38f1934e8f437577bb12d180612df073
+# Used when central AgnaGo repository remains private and cross-repo workflow_call is blocked.
+name: AgnaGo Verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      agnago_run_id:
+        description: AgnaGo run id
+        required: false
+        default: manual-verify
+        type: string
+      execution_mode:
+        description: verify | build_verify
+        required: false
+        default: verify
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: none
+  issues: none
+  deployments: none
+  id-token: none
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Initialize evidence directory
+        if: always()
+        env:
+          AGNAGO_RUN_ID: ${{ inputs.agnago_run_id }}
+          AGNAGO_REUSABLE_SHA: 714a1c3d38f1934e8f437577bb12d180612df073
+          AGNAGO_EXEC_MODE: ${{ inputs.execution_mode }}
+        run: |
+          mkdir -p .agnago-actions/reports
+          python3 - <<'PY'
+          import json, os, pathlib
+          ev = {
+            "schema": "agnago.actions.evidence.v1",
+            "agnagoRunId": os.environ.get("AGNAGO_RUN_ID"),
+            "repository": os.environ.get("GITHUB_REPOSITORY"),
+            "commitSha": os.environ.get("GITHUB_SHA"),
+            "workflowRef": os.environ.get("GITHUB_WORKFLOW_REF"),
+            "reusableWorkflowSha": os.environ.get("AGNAGO_REUSABLE_SHA"),
+            "executionMode": os.environ.get("AGNAGO_EXEC_MODE"),
+            "verifyStatus": "RUNNING",
+            "blockedReason": None,
+            "stages": {},
+            "tests": {"total": 0, "passed": 0, "failed": 0, "skipped": 0},
+            "conclusion": "RUNNING",
+          }
+          pathlib.Path(".agnago-actions/evidence.json").write_text(json.dumps(ev, indent=2), encoding="utf-8")
+          PY
+
+      - name: Setup Node (if package.json or e2e/package.json)
+        if: hashFiles('package.json', 'e2e/package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Node deps
+        if: hashFiles('package.json') != ''
+        run: |
+          if [ -f yarn.lock ]; then
+            yarn install --frozen-lockfile
+          elif [ -f pnpm-lock.yaml ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+          elif [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Install E2E Node deps & Playwright (if e2e/package.json)
+        if: hashFiles('e2e/package.json') != ''
+        run: |
+          cd e2e
+          if [ -f yarn.lock ]; then
+            yarn install --frozen-lockfile
+          elif [ -f pnpm-lock.yaml ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+          elif [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+          if grep -q '"@playwright/test"\|"playwright"' package.json; then
+            npx playwright install chromium --with-deps || npx playwright install chromium
+          fi
+
+      - name: Run VERIFY
+        id: verify
+        env:
+          AGNAGO_RUN_ID: ${{ inputs.agnago_run_id }}
+          AGNAGO_REUSABLE_SHA: 714a1c3d38f1934e8f437577bb12d180612df073
+          AGNAGO_EXEC_MODE: ${{ inputs.execution_mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p .agnago-actions/reports
+          python3 <<'PY'
+          import json, os, re, shutil, signal, subprocess, pathlib, time, urllib.request
+
+          reports = pathlib.Path(".agnago-actions/reports")
+          reports.mkdir(parents=True, exist_ok=True)
+          evidence_path = pathlib.Path(".agnago-actions/evidence.json")
+
+          evidence = {
+              "schema": "agnago.actions.evidence.v1",
+              "agnagoRunId": os.environ.get("AGNAGO_RUN_ID"),
+              "repository": os.environ.get("GITHUB_REPOSITORY"),
+              "commitSha": os.environ.get("GITHUB_SHA"),
+              "workflowRef": os.environ.get("GITHUB_WORKFLOW_REF"),
+              "reusableWorkflowSha": os.environ.get("AGNAGO_REUSABLE_SHA"),
+              "executionMode": os.environ.get("AGNAGO_EXEC_MODE"),
+              "verifyStatus": "RUNNING",
+              "blockedReason": None,
+              "exitCode": 0,
+              "stages": {},
+              "tests": {"total": 0, "passed": 0, "failed": 0, "skipped": 0},
+              "conclusion": "RUNNING",
+          }
+
+          def flush_evidence():
+              evidence_path.write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+
+          def resolve_cmd(argv):
+              resolved = shutil.which(argv[0])
+              return [resolved or argv[0], *argv[1:]]
+
+          def run_argv(argv, extra_env=None):
+              env = os.environ.copy()
+              if extra_env:
+                  env.update(extra_env)
+              p = subprocess.run(resolve_cmd(argv), env=env, text=True, encoding="utf-8", errors="replace", capture_output=True)
+              return p.returncode, (p.stdout or "") + "\n" + (p.stderr or "")
+
+          def parse_tap_counts(output_text):
+              clean = re.sub(r"\x1b\[[0-9;]*m", "", output_text or "")
+              t = p = f = s = 0
+              mt = re.search(r"(?:^|\n)\s*(?:#|\u2139)\s*tests\s+(\d+)", clean)
+              mp = re.search(r"(?:^|\n)\s*(?:#|\u2139)\s*pass\s+(\d+)", clean)
+              mf = re.search(r"(?:^|\n)\s*(?:#|\u2139)\s*fail\s+(\d+)", clean)
+              ms = re.search(r"(?:^|\n)\s*(?:#|\u2139)\s*skipped\s+(\d+)", clean)
+              if mt:
+                  t = int(mt.group(1))
+                  p = int(mp.group(1)) if mp else 0
+                  f = int(mf.group(1)) if mf else 0
+                  s = int(ms.group(1)) if ms else 0
+              return t, p, f, s
+
+          def parse_playwright_json(json_path):
+              if not json_path.exists():
+                  return 0, 0, 0, 0
+              try:
+                  data = json.loads(json_path.read_text(encoding="utf-8"))
+                  stats = data.get("stats") or {}
+                  passed_c = int(stats.get("expected") or 0)
+                  failed_c = int(stats.get("unexpected") or 0) + int(stats.get("flaky") or 0)
+                  skipped_c = int(stats.get("skipped") or 0)
+                  total_c = passed_c + failed_c + skipped_c
+                  return total_c, passed_c, failed_c, skipped_c
+              except Exception:
+                  return 0, 0, 0, 0
+
+          def terminate_process_tree(proc):
+              if proc is None or proc.poll() is not None:
+                  return
+              try:
+                  if os.name == "nt":
+                      subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+                  elif hasattr(os, "killpg"):
+                      os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                  else:
+                      proc.terminate()
+                  proc.wait(timeout=5)
+              except Exception:
+                  try:
+                      if hasattr(os, "killpg"):
+                          os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                      else:
+                          proc.kill()
+                      proc.wait(timeout=3)
+                  except Exception:
+                      pass
+
+          flush_evidence()
+
+          status = "PASS"
+          reason = ""
+          exit_code = 0
+          total = passed = failed = skipped = 0
+
+          exec_mode = str(os.environ.get("AGNAGO_EXEC_MODE") or "verify").strip()
+          pkg = pathlib.Path("package.json")
+          e2e_pkg = pathlib.Path("e2e/package.json")
+
+          if exec_mode not in ("verify", "build_verify"):
+              status, reason, exit_code = "BLOCKED", "INVALID_EXECUTION_MODE", 2
+          elif not pkg.exists() and not e2e_pkg.exists():
+              status, reason, exit_code = "NOT_CONFIGURED", "NO_RECOGNIZED_TEST_RUNNER", 2
+          else:
+              pkg_data = json.loads(pkg.read_text(encoding="utf-8")) if pkg.exists() else {}
+              scripts_dict = pkg_data.get("scripts") or {}
+              has_root_test = isinstance(scripts_dict.get("test"), str) and bool(scripts_dict["test"].strip()) and "no test specified" not in scripts_dict["test"].lower()
+              has_e2e_test = False
+              if e2e_pkg.exists():
+                  e2e_data = json.loads(e2e_pkg.read_text(encoding="utf-8"))
+                  e2e_scripts = e2e_data.get("scripts") or {}
+                  has_e2e_test = isinstance(e2e_scripts.get("test"), str) and bool(e2e_scripts["test"].strip())
+
+              if not has_root_test and not has_e2e_test:
+                  status, reason, exit_code = "NOT_CONFIGURED", "NO_RECOGNIZED_TEST_RUNNER", 2
+              else:
+                  has_build = isinstance(scripts_dict.get("build"), str) and bool(scripts_dict["build"].strip())
+                  if exec_mode == "build_verify" and not has_build:
+                      status, reason, exit_code = "BLOCKED", "BUILD_SCRIPT_MISSING_FOR_BUILD_VERIFY", 2
+                  should_build = status == "PASS" and has_build and (exec_mode == "build_verify" or (has_e2e_test and isinstance(scripts_dict.get("start"), str) and bool(scripts_dict["start"].strip())))
+                  if should_build:
+                      b_rc, b_out = run_argv(["npm", "run", "build"])
+                      evidence["stages"]["build"] = {"status": "PASSED" if b_rc == 0 else "FAILED", "exitCode": b_rc}
+                      flush_evidence()
+                      if b_rc != 0:
+                          status, reason, exit_code = "FAIL", "BUILD_COMMAND_FAILED", b_rc
+
+                  if status == "PASS" and has_root_test:
+                      r_rc, r_out = run_argv(["npm", "test"])
+                      rt, rp, rf, rs = parse_tap_counts(r_out)
+                      if rt == 0 and r_rc != 0:
+                          rt, rf = 1, 1
+                      total += rt
+                      passed += rp
+                      failed += rf
+                      skipped += rs
+                      evidence["stages"]["rootTests"] = {"status": "PASSED" if r_rc == 0 else "FAILED", "exitCode": r_rc, "total": rt, "passed": rp, "failed": rf, "skipped": rs}
+                      flush_evidence()
+                      if r_rc != 0:
+                          status, reason, exit_code = "FAIL", "ROOT_TEST_FAILED", r_rc
+
+                  if status == "PASS" and has_e2e_test:
+                      app_proc = None
+                      lf = None
+                      log_file = pathlib.Path(".agnago-actions/app-startup.log")
+                      base_url = os.environ.get("AGNAGO_APP_BASE_URL", "http://127.0.0.1:3000")
+                      try:
+                          if isinstance(scripts_dict.get("start"), str) and scripts_dict["start"].strip():
+                              import urllib.error
+                              lf = log_file.open("w", encoding="utf-8")
+                              popen_kwargs = {"stdout": lf, "stderr": subprocess.STDOUT}
+                              if hasattr(os, "setsid"):
+                                  popen_kwargs["start_new_session"] = True
+                              app_proc = subprocess.Popen(resolve_cmd(["npm", "start"]), **popen_kwargs)
+                              healthy = False
+                              exited_early = False
+                              startup_timeout_sec = max(1, int(os.environ.get("AGNAGO_APP_STARTUP_TIMEOUT_SEC") or "45"))
+                              for _ in range(startup_timeout_sec):
+                                  if app_proc.poll() is not None:
+                                      exited_early = True
+                                      break
+                                  try:
+                                      with urllib.request.urlopen(base_url, timeout=2) as resp:
+                                          if resp.status < 500:
+                                              healthy = True
+                                              break
+                                  except urllib.error.HTTPError as he:
+                                      if he.code < 500:
+                                          healthy = True
+                                          break
+                                  except Exception:
+                                      time.sleep(1)
+                              evidence["stages"]["appStartup"] = {"status": "PASSED" if healthy else "FAILED", "exitedEarly": exited_early}
+                              flush_evidence()
+                              if not healthy:
+                                  status, reason, exit_code = "FAIL", "APP_PROCESS_EXITED_EARLY" if exited_early else "APP_STARTUP_TIMEOUT", 1
+
+                          if status == "PASS":
+                              e2e_report_file = reports / "e2e-results.json"
+                              is_playwright = "playwright" in str(e2e_scripts.get("test", "")).lower() or any((pathlib.Path("e2e") / cfg).exists() for cfg in ("playwright.config.js", "playwright.config.ts", "playwright.config.mjs"))
+                              e2e_cmd = ["npm", "--prefix", "e2e", "test", "--", "--reporter=json"] if is_playwright else ["npm", "--prefix", "e2e", "test"]
+                              e_rc, e_out = run_argv(
+                                  e2e_cmd,
+                                  extra_env={
+                                      "BASE_URL": base_url,
+                                      "PLAYWRIGHT_JSON_OUTPUT_NAME": str(e2e_report_file.resolve()),
+                                  },
+                              )
+                              et, ep, ef, es = parse_playwright_json(e2e_report_file)
+                              if et == 0 and is_playwright and e_out.strip().startswith("{"):
+                                  try:
+                                      e2e_report_file.write_text(e_out, encoding="utf-8")
+                                      et, ep, ef, es = parse_playwright_json(e2e_report_file)
+                                  except Exception:
+                                      pass
+                              if et == 0:
+                                  et, ep, ef, es = parse_tap_counts(e_out)
+                              if et == 0 and e_rc != 0:
+                                  et, ef = 1, 1
+                              total += et
+                              passed += ep
+                              failed += ef
+                              skipped += es
+                              evidence["stages"]["e2eTests"] = {"status": "PASSED" if e_rc == 0 else "FAILED", "exitCode": e_rc, "total": et, "passed": ep, "failed": ef, "skipped": es}
+                              flush_evidence()
+                              if e_rc != 0:
+                                  status, reason, exit_code = "FAIL", "E2E_TEST_FAILED", e_rc
+                      finally:
+                          terminate_process_tree(app_proc)
+                          if lf is not None:
+                              lf.close()
+
+          if status == "PASS" and (total == 0 or passed == 0 or failed > 0):
+              if failed > 0:
+                  status, reason, exit_code = "FAIL", reason or "TEST_FAILED", exit_code or 1
+              else:
+                  status, reason, exit_code = "BLOCKED", "ZERO_TEST_PASS_REJECTED", 2
+
+          evidence["verifyStatus"] = status
+          evidence["blockedReason"] = reason or None
+          evidence["exitCode"] = int(exit_code)
+          evidence["tests"] = {"total": total, "passed": passed, "failed": failed, "skipped": skipped}
+          evidence["conclusion"] = status
+          flush_evidence()
+          print(json.dumps(evidence))
+          if status in ("BLOCKED", "NOT_CONFIGURED"):
+              raise SystemExit(2)
+          if status != "PASS":
+              raise SystemExit(1)
+          PY
+
+      - name: Finalize evidence on setup failure
+        if: failure() && steps.verify.outcome != 'failure'
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          p = pathlib.Path(".agnago-actions/evidence.json")
+          ev = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+          if ev.get("verifyStatus") in (None, "RUNNING"):
+              ev["verifyStatus"] = "FAIL"
+              ev["conclusion"] = "FAIL"
+              ev["blockedReason"] = "SETUP_OR_DEPENDENCY_INSTALL_FAILED"
+              p.write_text(json.dumps(ev, indent=2), encoding="utf-8")
+          PY
+
+      - name: Upload VERIFY evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agnago-evidence-${{ inputs.agnago_run_id }}
+          path: |
+            .agnago-actions/evidence.json
+            .agnago-actions/app-startup.log
+            .agnago-actions/reports/
+          if-no-files-found: warn
