@@ -442,14 +442,18 @@ jobs:
                   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
                   const names = new Set(entries.map((e) => e.name));
                   let ecosystem = null, buildCmd = null, testCmd = null, heavy = false;
-                  // Nested package.json (e2e harnesses, packages/*) often lack installed deps on the runner.
+                  // Nested package.json: register when patches touch this tree (e.g. app/client).
+                  // Skip untouched deep packages (e2e harnesses) that lack runner deps.
                   if (names.has("package.json") && rel) {
-                    for (const e of entries) {
-                      if (e.isDirectory() && !skipDirs.has(e.name)) {
-                        scan(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name, depth + 1);
+                    const touched = patchedPaths.some((p) => p === rel || p.startsWith(rel + "/"));
+                    if (!touched) {
+                      for (const e of entries) {
+                        if (e.isDirectory() && !skipDirs.has(e.name)) {
+                          scan(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name, depth + 1);
+                        }
                       }
+                      return;
                     }
-                    return;
                   }
                   if (names.has("package.json")) {
                     ecosystem = "node";
@@ -527,7 +531,8 @@ jobs:
                   break;
                 }
 
-                // Change-scoped verify: only modules touched by patches (cap 3). Falls back to root or first project.
+                // Change-scoped verify: only modules touched by patches (cap 3).
+                // Never fall back to an unrelated java_maven root when patches live under app/client.
                 function touches(proj) {
                   if (!patchedPaths.length) return proj.root === ".";
                   if (proj.root === ".") {
@@ -536,6 +541,41 @@ jobs:
                   return patchedPaths.some((p) => p === proj.root || p.startsWith(proj.root + "/"));
                 }
                 let toVerify = projects.filter(touches);
+                if (toVerify.length === 0 && patchedPaths.length > 0) {
+                  // Longest project root that is a prefix of any patch.
+                  const ranked = projects
+                    .map((proj) => {
+                      const hit = patchedPaths.find((p) => p === proj.root || p.startsWith(proj.root + "/"));
+                      return hit ? { proj, len: String(proj.root).length } : null;
+                    })
+                    .filter(Boolean)
+                    .sort((a, b) => b.len - a.len);
+                  if (ranked.length) toVerify = ranked.map((r) => r.proj);
+                }
+                if (toVerify.length === 0 && patchedPaths.length > 0) {
+                  // Patch-presence smoke under the first patched path — do NOT claim server maven verified client TS.
+                  lastProjectResults = [{
+                    root: String(path.dirname(patchedPaths[0]) || ".").split(path.sep).join("/") || ".",
+                    ecosystem: "patch_scoped",
+                    buildSkipped: true,
+                    buildStatus: "NOT_APPLICABLE",
+                    testCommand: "echo agnago-patch-presence-smoke",
+                    testExitCode: 0,
+                    status: "PASSED",
+                    note: "No matching package project for patched paths; smoke proves files on disk only."
+                  }];
+                  const missing = patchedPaths.filter((rel) => !fs.existsSync(path.join(workRoot, rel)));
+                  if (missing.length === 0) {
+                    buildExitCode = 0;
+                    testExitCode = 0;
+                    status = "PASSED";
+                    executionLogs += `patch-scoped smoke ok (${patchedPaths.length} file(s)); no FE/BE project tests executed\n`;
+                    break;
+                  }
+                  status = "FAILED";
+                  failureOutput = `Patched files missing on disk: ${missing.join(", ")}`;
+                  break;
+                }
                 if (toVerify.length === 0) toVerify = projects.filter((p) => p.root === ".");
                 if (toVerify.length === 0) toVerify = [projects[0]];
                 toVerify = toVerify.slice(0, 3);
