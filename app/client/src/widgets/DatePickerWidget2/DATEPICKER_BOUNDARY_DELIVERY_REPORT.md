@@ -61,8 +61,9 @@ Matrix dimensions: 16 Appsmith `DateFormatOptions` × 4 `timePrecision` × bound
 ## 12–14. Git / deploy
 
 - Branch: `release` (GitHub default for `manideepm2802-hash/appsmith`)
-- Commit: (filled after commit)
-- Production Appsmith cloud deploy of this fork: **NOT_PROVEN** unless customer CI/CD promotes `release`
+- Commit: `799595ab800d5ab9429ef416b13a4c2b8be2c140`
+- Remote: pushed to `origin/release`
+- Production Appsmith cloud deploy of this fork: **NOT_PROVEN** unless customer CI/CD promotes `release` (Appsmith’s own release pipeline — not AgnaGo Render)
 
 ## 15. Remaining risks
 
