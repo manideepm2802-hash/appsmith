@@ -1,0 +1,10 @@
+{
+  "totalGenerated": 990,
+  "totalExecuted": 990,
+  "passed": 990,
+  "failed": 0,
+  "blocked": 0,
+  "notProven": 0,
+  "requirementCoverageNote": "Coverage measured against generated requirement matrix (formats × precisions × boundary shapes × tz offsets). Not claimed as 100% of all Appsmith DatePicker product surface.",
+  "failures": []
+}

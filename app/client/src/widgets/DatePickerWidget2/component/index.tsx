@@ -19,6 +19,7 @@ import {
 } from "ee/constants/messages";
 import { LabelPosition } from "components/constants";
 import { parseDate } from "./utils";
+import { isDateWithinRange } from "../validations";
 import { lightenColor, PopoverStyles } from "widgets/WidgetUtils";
 import LabelWithTooltip, {
   labelLayoutStyles,
@@ -425,35 +426,17 @@ class DatePickerComponent extends React.Component<
   }
 
   isValidDate = (date: Date): boolean => {
-    let isValid = true;
-    const parsedCurrentDate = moment(date);
-
-    if (this.props.minDate) {
-      const parsedMinDate = moment(this.props.minDate);
-
-      if (
-        this.props.minDate &&
-        parsedMinDate.isValid() &&
-        !parsedCurrentDate.isSame(parsedMinDate, "day") &&
-        parsedCurrentDate.isBefore(parsedMinDate)
-      ) {
-        isValid = false;
-      }
-    }
-
-    if (this.props.maxDate) {
-      const parsedMaxDate = moment(this.props.maxDate);
-
-      if (
-        isValid &&
-        this.props.maxDate &&
-        parsedMaxDate.isValid() &&
-        !parsedCurrentDate.isSame(parsedMaxDate, "day") &&
-        parsedCurrentDate.isAfter(parsedMaxDate)
-      ) {
-        isValid = false;
-      }
-    }
+    // Shared inclusive min/max policy (parity with derived.js / isDateWithinRange).
+    // Previous "same calendar day always valid" loophole ignored timePrecision.
+    const isValid = isDateWithinRange(
+      date,
+      this.props.minDate,
+      this.props.maxDate,
+      {
+        dateFormat: this.props.dateFormat || ISO_DATE_FORMAT,
+        timePrecision: this.props.timePrecision,
+      },
+    );
 
     if (!isValid && this.props?.onDateOutOfRange) {
       this.props.onDateOutOfRange();

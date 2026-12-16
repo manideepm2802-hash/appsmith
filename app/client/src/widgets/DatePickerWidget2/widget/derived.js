@@ -1,19 +1,27 @@
 /* eslint-disable @typescript-eslint/no-unused-vars*/
+/**
+ * Derived DatePicker2.isValid — must stay algorithmically aligned with
+ * ../validations.ts isDateWithinRange (inclusive min/max + timePrecision).
+ */
 export default {
   isValidDate: (props, moment, _) => {
     if (!props.selectedDate && !props.isRequired) {
       return true;
     }
 
-    const minDate = props.minDate ? new Date(props.minDate) : null;
-    const maxDate = props.maxDate ? new Date(props.maxDate) : null;
-    const selectedDate = props.selectedDate
-      ? moment(new Date(props.selectedDate))
-      : props.selectedDate;
-
-    if (!selectedDate) {
+    if (!props.selectedDate) {
       return !props.isRequired;
     }
+
+    const selectedDate = moment(props.selectedDate);
+    if (!selectedDate.isValid()) {
+      return false;
+    }
+
+    const minRaw = props.minDate ? moment(props.minDate) : null;
+    const maxRaw = props.maxDate ? moment(props.maxDate) : null;
+    const minDate = minRaw && minRaw.isValid() ? minRaw : null;
+    const maxDate = maxRaw && maxRaw.isValid() ? maxRaw : null;
 
     let granularity,
       inclusivity = "[]";
@@ -33,7 +41,12 @@ export default {
     }
 
     if (minDate && maxDate) {
-      return selectedDate.isBetween(minDate, maxDate, granularity, inclusivity);
+      if (granularity) {
+        return selectedDate.isBetween(minDate, maxDate, granularity, inclusivity);
+      }
+      return (
+        selectedDate.isSameOrAfter(minDate) && selectedDate.isSameOrBefore(maxDate)
+      );
     }
 
     if (minDate) {
