@@ -349,39 +349,48 @@ jobs:
                 );
                 process.env.TASK_DESCRIPTION = reqText.slice(0, 8000);
                 globalThis.__agnagoTaskDescription = reqText.slice(0, 8000);
-                const words = reqText.toLowerCase().match(/[a-z]{3,}/g) || [];
-                const hot = new Set(words.filter((w) => ["csv","export","import","table","quote","comma","escape","download","spreadsheet","excel","date","picker","validation","min","max","boundary"].includes(w)));
-                if (hot.size) {
-                  const hits = [];
-                  function walk(dir, depth) {
-                    if (hits.length >= 20 || depth > 6) return;
-                    let entries = [];
-                    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-                    for (const entry of entries) {
-                      if (hits.length >= 20) break;
-                      if (["node_modules",".git","dist","build","target",".idea",".mvn"].includes(entry.name)) continue;
-                      const full = path.join(dir, entry.name);
-                      let st; try { st = fs.lstatSync(full); } catch { continue; }
-                      if (st.isSymbolicLink()) continue;
-                      const rel = path.relative(process.cwd(), full).replace(/\\/g, "/");
-                      if (st.isDirectory()) walk(full, depth + 1);
-                      else if (/\.(js|jsx|ts|tsx|java|py|go|cs|php|rb)$/i.test(entry.name)) {
-                        const low = (rel + " " + entry.name).toLowerCase();
-                        if ([...hot].some((h) => low.includes(h))) {
-                          const content = fs.readFileSync(full, "utf8");
-                          if (content.length <= 30000) hits.push({ path: rel, content });
-                        }
-                      }
-                    }
-                  }
-                  walk(process.cwd(), 0);
-                  if (hits.length) {
-                    const byPath = new Map(sourceFiles.map((f) => [f.path, f]));
-                    for (const h of hits) byPath.set(h.path, h);
-                    sourceFiles.length = 0;
-                    sourceFiles.push(...hits, ...[...byPath.values()].filter((f) => !hits.some((h) => h.path === f.path)).slice(0, 24));
-                  }
+                // Rank every tracked file by how strongly its path matches the requirement wording
+                // (words repeated in the requirement weigh more; filename hits beat folder hits).
+                const stop = new Set(["when","then","that","this","with","from","should","must","have","will","into","only","also","been","they","their","there","which","while","after","before","until","once","each","other","existing","remain","retain","work","works","make","sure","able","allow","does","still","more","same","than","what","where","without","multiple","times","another","previous","completes","complete","successfully","additional","unaffected","become","available","given","able","need","needs","like","some","these","those","about","above","below","over","under","again","very","just","being","because","could","would"]);
+                const freq = new Map();
+                for (const w of reqText.toLowerCase().match(/[a-z][a-z0-9]{3,}/g) || []) {
+                  if (stop.has(w)) continue;
+                  freq.set(w, (freq.get(w) || 0) + 1);
                 }
+                let tracked = [];
+                try {
+                  tracked = execSync("git ls-files", { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 }).split("\n").filter(Boolean);
+                } catch {}
+                const srcRe = /\.(js|jsx|ts|tsx|mjs|cjs|vue|svelte|java|kt|py|go|rs|cs|php|rb|scala|swift|dart)$/i;
+                const scored = [];
+                for (const rel of tracked) {
+                  if (!srcRe.test(rel) || /(^|\/)(node_modules|dist|build|vendor|\.agnago)\//.test(rel) || /\.min\.js$/i.test(rel)) continue;
+                  const low = rel.toLowerCase();
+                  const base = low.split("/").pop();
+                  let score = 0;
+                  for (const [kw, n] of freq) {
+                    if (base.includes(kw)) score += 3 * n;
+                    else if (low.includes(kw)) score += n;
+                  }
+                  if (score <= 0) continue;
+                  if (/\.(test|spec)\.|__tests__|\/tests?\//.test(low)) score *= 0.8;
+                  scored.push({ rel, score });
+                }
+                scored.sort((a, b) => b.score - a.score || a.rel.length - b.rel.length);
+                const hits = [];
+                for (const { rel } of scored) {
+                  if (hits.length >= 40) break;
+                  try {
+                    const content = fs.readFileSync(rel, "utf8");
+                    if (content.length <= 60000) hits.push({ path: rel, content });
+                  } catch {}
+                }
+                if (hits.length) {
+                  const others = sourceFiles.filter((f) => !hits.some((h) => h.path === f.path)).slice(0, 8);
+                  sourceFiles.length = 0;
+                  sourceFiles.push(...hits, ...others);
+                }
+                progress(`context: ${hits.length} requirement-matched files (keywords: ${[...freq.keys()].slice(0, 8).join(", ")}); top: ${hits.slice(0, 5).map((h) => h.path).join(", ")}`);
               } catch {}
               let executionLogs = "";
               for (let attempt = 1; attempt <= 2; attempt++) {
@@ -659,6 +668,154 @@ jobs:
                 }
                 if (verifyOnly) {
                   executionLogs += "VERIFY_ONLY: code already present / verification probes only (no application source rewrite)\n";
+                }
+                const nativeTests = patchedPaths.filter((p) =>
+                  !/agnago-generated|\.ac-runner\.|^\.agnago\//i.test(p) &&
+                  /(\.(test|spec)\.[cm]?[jt]sx?$)|(_test\.go$)|((^|\/)test_[^\/]*\.py$)|(_test\.py$)|(Tests?\.(java|kt)$)/.test(p)
+                );
+                const hasGeneratedHarness = patchedPaths.some((p) => /\.ac-runner\.|agnago-generated|^\.agnago\//i.test(p));
+                if (!hasGeneratedHarness && (nativeTests.length > 0 || appSources.length > 0)) {
+                  const { spawnSync } = require("child_process");
+                  const runSh = (cmd, cwd, timeoutMs, extraEnv) => {
+                    progress(`$ (${path.relative(workRoot, cwd) || "."}) ${cmd}`);
+                    const r = spawnSync("bash", ["-lc", cmd], {
+                      cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+                      timeout: timeoutMs || Number(process.env.AGNAGO_CMD_TIMEOUT_MS) || 600000,
+                      env: { ...process.env, CI: "true", ...(extraEnv || {}) }
+                    });
+                    const out = String(r.stdout || "") + "\n" + String(r.stderr || "");
+                    const timedOut = r.error && /ETIMEDOUT/.test(String(r.error.code || r.error.message));
+                    return { ok: r.status === 0, code: timedOut ? 124 : (typeof r.status === "number" ? r.status : 1), out: (timedOut ? "TIMED OUT\n" : "") + out.slice(-3000) };
+                  };
+                  const markers = ["package.json", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "setup.py", "requirements.txt", "pytest.ini"];
+                  const ownerOf = (rel) => {
+                    let dir = path.dirname(path.join(workRoot, rel));
+                    while (dir.startsWith(workRoot)) {
+                      for (const m of markers) if (fs.existsSync(path.join(dir, m))) return { dir, marker: m };
+                      if (dir === workRoot) break;
+                      dir = path.dirname(dir);
+                    }
+                    return null;
+                  };
+                  const groups = new Map();
+                  for (const rel of [...nativeTests, ...appSources]) {
+                    const o = ownerOf(rel);
+                    if (!o) continue;
+                    const g = groups.get(o.dir) || { dir: o.dir, marker: o.marker, tests: [], sources: [] };
+                    (nativeTests.includes(rel) ? g.tests : g.sources).push(path.relative(o.dir, path.join(workRoot, rel)).split(path.sep).join("/"));
+                    groups.set(o.dir, g);
+                  }
+
+                  // Throwaway databases for tests: start what the project depends on, with dummy credentials.
+                  const dbEnv = {};
+                  const started = [];
+                  const depsBlob = [...groups.values()].map((g) => {
+                    let s = "";
+                    for (const f of ["package.json", "pom.xml", "build.gradle", "build.gradle.kts", "requirements.txt", "pyproject.toml", "go.mod", "docker-compose.yml", "docker-compose.yaml"]) {
+                      try { s += fs.readFileSync(path.join(g.dir, f), "utf8"); } catch {}
+                      try { s += fs.readFileSync(path.join(workRoot, f), "utf8"); } catch {}
+                    }
+                    return s;
+                  }).join("\n").toLowerCase();
+                  const services = [
+                    { name: "mongo", re: /mongo(db|ose)?/, run: "docker run -d --name agnago-mongo -p 27017:27017 mongo:7", env: { MONGODB_URI: "mongodb://localhost:27017/agnago_test", MONGO_URL: "mongodb://localhost:27017/agnago_test", APPSMITH_DB_URL: "mongodb://localhost:27017/agnago_test" } },
+                    { name: "redis", re: /redis|ioredis|lettuce|jedis/, run: "docker run -d --name agnago-redis -p 6379:6379 redis:7", env: { REDIS_URL: "redis://localhost:6379", APPSMITH_REDIS_URL: "redis://localhost:6379" } },
+                    { name: "postgres", re: /postgres|"pg"|psycopg|pgx|r2dbc-postgresql/, run: "docker run -d --name agnago-postgres -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=agnago_test postgres:16", env: { DATABASE_URL: "postgres://postgres:postgres@localhost:5432/agnago_test", PGHOST: "localhost", PGUSER: "postgres", PGPASSWORD: "postgres", PGDATABASE: "agnago_test" } },
+                    { name: "mysql", re: /mysql|mariadb/, run: "docker run -d --name agnago-mysql -p 3306:3306 -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=agnago_test mysql:8", env: { MYSQL_URL: "mysql://root:root@localhost:3306/agnago_test" } }
+                  ];
+                  for (const s of services) {
+                    if (!s.re.test(depsBlob)) continue;
+                    const r = runSh(s.run, workRoot, 180000);
+                    if (r.ok) { started.push(s.name); Object.assign(dbEnv, s.env); }
+                    executionLogs += `[test-db ${s.name}] ${r.ok ? "started" : "failed: " + r.out.slice(-200)}\n`;
+                  }
+                  if (started.length) runSh("sleep 8", workRoot, 30000);
+
+                  const results = [];
+                  let allOk = true;
+                  const installMs = Number(process.env.AGNAGO_INSTALL_TIMEOUT_MS) || 1200000;
+                  for (const g of groups.values()) {
+                    const rootRel = path.relative(workRoot, g.dir).split(path.sep).join("/") || ".";
+                    const q = (list) => list.map((f) => JSON.stringify(f)).join(" ");
+                    let cmd = null;
+                    if (g.marker === "package.json") {
+                      let lockDir = g.dir;
+                      while (lockDir.startsWith(workRoot) && !["yarn.lock", "pnpm-lock.yaml", "package-lock.json"].some((l) => fs.existsSync(path.join(lockDir, l)))) {
+                        if (lockDir === workRoot) break;
+                        lockDir = path.dirname(lockDir);
+                      }
+                      const has = (f) => fs.existsSync(path.join(lockDir, f));
+                      const install = has("yarn.lock")
+                        ? (has(".yarnrc.yml") ? "corepack enable && (yarn install --immutable || yarn install)" : "yarn install --frozen-lockfile --ignore-engines || yarn install --ignore-engines")
+                        : has("pnpm-lock.yaml") ? "corepack enable && pnpm install --frozen-lockfile"
+                        : has("package-lock.json") ? "npm ci --no-audit --no-fund || npm install --no-audit --no-fund"
+                        : "npm install --no-audit --no-fund";
+                      const inst = runSh(install, lockDir, installMs);
+                      executionLogs += `[install ${path.relative(workRoot, lockDir) || "."}] exit=${inst.code}\n`;
+                      if (!inst.ok) {
+                        allOk = false;
+                        results.push({ root: rootRel, ecosystem: "node", buildCommand: install, buildExitCode: inst.code, testCommand: "not run (dependency install failed)", testExitCode: 1, status: "FAILED", note: inst.out.slice(-800) });
+                        continue;
+                      }
+                      let pj = {};
+                      try { pj = JSON.parse(fs.readFileSync(path.join(g.dir, "package.json"), "utf8")); } catch {}
+                      const deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) };
+                      const testScript = String((pj.scripts && pj.scripts.test) || "");
+                      if (deps.vitest || /vitest/.test(testScript)) {
+                        cmd = g.tests.length ? `npx vitest run ${q(g.tests)}` : `npx vitest related --run ${q(g.sources)}`;
+                      } else if (deps.jest || deps["react-scripts"] || /jest/.test(testScript) || fs.existsSync(path.join(g.dir, "jest.config.js")) || fs.existsSync(path.join(g.dir, "jest.config.ts"))) {
+                        cmd = g.tests.length ? `npx jest --ci ${q(g.tests)}` : `npx jest --ci --findRelatedTests ${q(g.sources)}`;
+                      } else if (deps.mocha && g.tests.length) {
+                        cmd = `npx mocha ${q(g.tests)}`;
+                      } else if (g.tests.length) {
+                        cmd = `node --test ${q(g.tests)}`;
+                      }
+                    } else if (g.marker === "go.mod") {
+                      const dirs = [...new Set([...g.tests, ...g.sources].map((f) => "./" + (path.dirname(f) === "." ? "" : path.dirname(f))))];
+                      cmd = `go test ${dirs.map((d) => JSON.stringify(d.replace(/\/$/, "") || ".")).join(" ")}`;
+                    } else if (["pyproject.toml", "setup.py", "requirements.txt", "pytest.ini"].includes(g.marker)) {
+                      const prep = [
+                        fs.existsSync(path.join(g.dir, "requirements.txt")) ? "pip install -q -r requirements.txt" : "",
+                        fs.existsSync(path.join(g.dir, "pyproject.toml")) || fs.existsSync(path.join(g.dir, "setup.py")) ? "(pip install -q -e . || true)" : "",
+                        "pip install -q pytest"
+                      ].filter(Boolean).join(" && ");
+                      cmd = `${prep} && python -m pytest -q ${g.tests.length ? q(g.tests) : ""}`;
+                    } else if (g.marker === "pom.xml") {
+                      const classes = g.tests.map((f) => path.basename(f).replace(/\.(java|kt)$/, "")).join(",");
+                      cmd = classes ? `mvn -B -q test -Dtest=${classes} -Dsurefire.failIfNoSpecifiedTests=false` : null;
+                    } else if (g.marker.startsWith("build.gradle")) {
+                      const gradle = fs.existsSync(path.join(g.dir, "gradlew")) ? "./gradlew" : "gradle";
+                      const filters = g.tests.map((f) => `--tests ${path.basename(f).replace(/\.(java|kt)$/, "")}`).join(" ");
+                      cmd = filters ? `${gradle} test ${filters}` : null;
+                    }
+                    if (!cmd) {
+                      allOk = false;
+                      results.push({ root: rootRel, ecosystem: g.marker, buildSkipped: true, buildStatus: "NOT_APPLICABLE", testCommand: "none", testExitCode: 2, status: "NOT_EXECUTED", note: "The change has no test that the test framework of this project can run. AgnaGo does not report PASS without an executed test." });
+                      continue;
+                    }
+                    const r = runSh(cmd, g.dir, undefined, dbEnv);
+                    executionLogs += `[native-test ${rootRel}] ${cmd}\nexit=${r.code}\n${r.out.slice(-1500)}\n`;
+                    if (!r.ok) allOk = false;
+                    results.push({ root: rootRel, ecosystem: g.marker, buildSkipped: true, buildStatus: "NOT_APPLICABLE", testCommand: cmd, testExitCode: r.code, status: r.ok ? "PASSED" : "FAILED", testDatabases: started, note: r.out.slice(-800) });
+                  }
+                  if (groups.size === 0) {
+                    allOk = false;
+                    results.push({ root: ".", ecosystem: "unknown", testCommand: "none", testExitCode: 2, status: "NOT_EXECUTED", note: "No project (package.json, pom.xml, go.mod, pyproject…) owns the changed files." });
+                  }
+                  lastProjectResults = results;
+                  if (allOk) {
+                    buildExitCode = 0;
+                    testExitCode = 0;
+                    status = "PASSED";
+                    break;
+                  }
+                  testExitCode = 1;
+                  failureOutput = results
+                    .filter((r) => r.status !== "PASSED")
+                    .map((r) => `[${r.root}] ${r.status}: ${r.testCommand}\n${String(r.note || "").slice(-700)}`)
+                    .join("\n")
+                    .slice(0, 2000);
+                  continue;
                 }
                 const acRunners = patchedPaths.filter((p) => /\.ac-runner\.(cjs|mjs|js)$/i.test(p));
                 const layerProbeFiles = patchedPaths.filter((p) =>
@@ -1142,7 +1299,7 @@ jobs:
             ${{ runner.temp }}/agnago-eng-artifacts/evidence.json
             ${{ runner.temp }}/agnago-eng-artifacts/screenshots/
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
       - name: Remove worker workspace
         if: always()
