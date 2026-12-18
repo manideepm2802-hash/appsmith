@@ -494,6 +494,26 @@ jobs:
               const agentPaths = new Set();
               const agentIgnoreRe = /(^|\/)(\.aider[^\/]*|node_modules|\.agnago|__pycache__|\.pytest_cache|\.gradle|target|dist|build|coverage)(\/|$)|\.(pyc|class|log)$/;
               const agentProtectedRe = /^(\.git\/|\.github\/workflows\/)|(^|\/)\.env(\.[^\/]*)?$|\.pem$/;
+              const agentTestRe = /(\.(test|spec)\.[cm]?[jt]sx?$)|(_test\.go$)|((^|\/)test_[^\/]*\.py$)|(_test\.py$)|(Tests?\.(java|kt|cs|php|swift)$)|((Spec|Suite|Test)\.scala$)|(_spec\.rb$)|(_test\.rb$)|(_test\.exs$)|(_test\.dart$)|((^|\/)test_[^\/]*\.(c|cc|cpp)$)|(_test\.(c|cc|cpp)$)|((^|\/)tests\/[^\/]+\.rs$)/;
+              const agentE2eRe = /(^|\/)(cypress|e2e|playwright|integration-tests?)\/|\.cy\.[cm]?[jt]sx?$|\.e2e\.[cm]?[jt]sx?$/i;
+              const quotaRe = /quota_exhausted|exceeded your current quota|insufficient_quota|credit balance is too low|billing (details|hard limit)/i;
+              let aiQuotaExhausted = false;
+              const quotaMessage = () =>
+                "AI_PROVIDER_QUOTA_EXHAUSTED: your AI provider rejected requests because the API key quota or credits are used up, so AgnaGo stopped instead of retrying. Add billing/credits for the key or choose another model in AI Engine Settings, then click Retry.";
+              function nearbyTests(srcRel) {
+                const found = [];
+                const dir = path.dirname(srcRel);
+                for (const d of [dir, path.join(dir, "__tests__"), path.join(dir, "test"), path.join(dir, "tests"), path.dirname(dir), path.join(path.dirname(dir), "__tests__")]) {
+                  try {
+                    for (const f of fs.readdirSync(d)) {
+                      const rel = path.join(d, f).split(path.sep).join("/");
+                      if (agentTestRe.test(rel) && !agentE2eRe.test(rel) && fs.statSync(rel).size < 60000) found.push(rel);
+                    }
+                  } catch {}
+                  if (found.length >= 2) break;
+                }
+                return found.slice(0, 2);
+              }
               if (!agentEnabled) progress(`coding agent disabled (${llmToken ? "AGNAGO_AGENT=0" : "control plane did not issue a model token"}); using single-shot AI patch`);
               function ensureCodingAgent() {
                 if (agentBin !== null) return agentBin;
@@ -537,11 +557,29 @@ jobs:
                 }
                 return map;
               }
-              async function runCodingAgent(attempt, priorFailure) {
+              async function runCodingAgent(attempt, priorFailure, testsFor) {
                 const bin = ensureCodingAgent();
                 if (!bin) return { ok: false, unavailable: true, error: "coding agent could not be installed", patches: [] };
                 const before = gitDirtyMap();
-                const msg = [
+                const label = testsFor ? `attempt ${attempt} (tests)` : `attempt ${attempt}`;
+                const msg = testsFor ? [
+                  "Application code for the task below has already been changed in these files:",
+                  ...testsFor.sources.map((f) => `- ${f}`),
+                  "",
+                  "Write the automated tests for that change now. Do not rewrite the application code unless a test exposes a real bug.",
+                  "",
+                  "TASK:",
+                  String(process.env.TASK_DESCRIPTION || "").slice(0, 6000),
+                  "",
+                  "RULES:",
+                  "- Use the test framework, file naming and location of the example test files in the chat (create a new test file next to them, or next to the changed file).",
+                  "- One test case per expected behaviour and acceptance criterion, including failure, retry and edge cases.",
+                  "- Render or call the changed code and assert real outcomes (mock network/API calls where the project already does); never assert on source text.",
+                  "- Unit or integration tests the project test runner executes; not end-to-end browser specs.",
+                  "- Create a new file with a SEARCH/REPLACE block whose SEARCH section is empty.",
+                  "- Do not edit .github/workflows, .env files, lockfiles, package.json or version pins.",
+                  priorFailure ? `\nThe previous verification output was:\n${String(priorFailure).slice(0, 3000)}` : ""
+                ].join("\n") : [
                   "Implement the following task in this repository by changing the real application code.",
                   "",
                   "TASK:",
@@ -560,9 +598,13 @@ jobs:
                   "- Do not create documentation-only changes, placeholder files or tool-specific files.",
                   priorFailure ? `\nThe previous attempt failed verification. Fix the cause shown here:\n${String(priorFailure).slice(0, 4000)}` : ""
                 ].join("\n");
-                const msgFile = path.join(process.env.OUT_DIR, `agent-task-${attempt}.md`);
+                const suffix = testsFor ? `${attempt}-tests` : `${attempt}`;
+                const msgFile = path.join(process.env.OUT_DIR, `agent-task-${suffix}.md`);
                 fs.writeFileSync(msgFile, msg, "utf8");
-                const files = [...new Set([...agentPaths, ...rankedPaths])].filter((f) => fs.existsSync(f)).slice(0, 8);
+                const files = (testsFor
+                  ? [...new Set([...testsFor.sources, ...testsFor.examples])]
+                  : [...new Set([...agentPaths, ...rankedPaths])]
+                ).filter((f) => fs.existsSync(f)).slice(0, 8);
                 const args = [
                   "--model", process.env.AGNAGO_AGENT_MODEL_NAME || "openai/agnago-byok",
                   "--edit-format", process.env.AGNAGO_AGENT_EDIT_FORMAT || "diff",
@@ -572,13 +614,13 @@ jobs:
                   "--map-tokens", String(process.env.AGNAGO_AGENT_MAP_TOKENS || "2048"),
                   "--timeout", "300",
                   "--encoding", "utf-8",
-                  "--chat-history-file", path.join(process.env.OUT_DIR, `agent-chat-${attempt}.md`),
+                  "--chat-history-file", path.join(process.env.OUT_DIR, `agent-chat-${suffix}.md`),
                   "--input-history-file", path.join(process.env.OUT_DIR, "agent-input-history.txt"),
                   "--message-file", msgFile,
                   ...files
                 ];
                 const timeoutMs = Number(process.env.AGNAGO_AGENT_TIMEOUT_MS) || 25 * 60 * 1000;
-                progress(`attempt ${attempt}: coding agent working (timeout ${Math.round(timeoutMs / 60000)}m; starting files: ${files.join(", ") || "none, repo map only"})`);
+                progress(`${label}: coding agent working (timeout ${Math.round(timeoutMs / 60000)}m; starting files: ${files.join(", ") || "none, repo map only"})`);
                 args.unshift("--openai-api-base", `${cpUrl}/api/worker/llm/v1`, "--api-key", `openai=${llmToken}`);
                 const childEnv = { ...process.env, PYTHONIOENCODING: "utf-8", AIDER_ANALYTICS: "false" };
                 delete childEnv.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
@@ -663,8 +705,16 @@ jobs:
                   } catch {}
                 }
                 const secs = Math.round((Date.now() - startedAt) / 1000);
-                progress(`attempt ${attempt}: coding agent finished in ${secs}s (exit ${result.code}); changed files: ${patches.map((p) => p.relativePath).join(", ") || "none"}`);
+                progress(`${label}: coding agent finished in ${secs}s (exit ${result.code}); changed files: ${patches.map((p) => p.relativePath).join(", ") || "none"}`);
                 const tailText = String(result.tail || "").trim().slice(-1500);
+                const tailAll = String(result.tail || "");
+                let lastQuota = -1;
+                for (const m of tailAll.matchAll(new RegExp(quotaRe.source, "gi"))) lastQuota = m.index;
+                // Aider backs off for over a minute before giving up, so a per-minute throttle recovers inside it.
+                if (lastQuota >= 0 && !/Applied edit to|Tokens: [1-9]/.test(tailAll.slice(lastQuota))) {
+                  aiQuotaExhausted = true;
+                  progress(`${label}: AI provider quota exhausted; no further AI calls will be made`);
+                }
                 return {
                   ok: patches.length > 0,
                   patches,
@@ -681,8 +731,26 @@ jobs:
                 }
                 let impl = null;
                 let implRes = null;
+                if (aiQuotaExhausted) {
+                  status = "BLOCKED";
+                  failureOutput = `${quotaMessage()}\n${failureOutput || ""}`.slice(0, 3000);
+                  break;
+                }
                 if (agentEnabled && !agentUnavailable) {
-                  const agentResult = await runCodingAgent(attempt, failureOutput);
+                  let agentResult = await runCodingAgent(attempt, failureOutput);
+                  const codeRe = /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|fs|rb|php|rs|swift|ex|exs|dart|c|cc|cpp|cxx|h|hpp)$/i;
+                  const changedSources = [...agentPaths].filter((p) => codeRe.test(p) && !agentTestRe.test(p) && !agentE2eRe.test(p));
+                  const changedTests = [...agentPaths].filter((p) => agentTestRe.test(p) && !agentE2eRe.test(p));
+                  if (agentResult.ok && changedSources.length && !changedTests.length && !aiQuotaExhausted && !cancelled) {
+                    const examples = [...new Set(changedSources.flatMap((s) => nearbyTests(s)))].slice(0, 3);
+                    progress(`attempt ${attempt}: application code changed without a unit test; asking the agent to write tests (examples: ${examples.join(", ") || "none found"})`);
+                    agentResult = await runCodingAgent(attempt, failureOutput, { sources: changedSources.slice(0, 5), examples });
+                  }
+                  if (aiQuotaExhausted && !(agentResult.ok && agentResult.patches.length)) {
+                    status = "BLOCKED";
+                    failureOutput = quotaMessage();
+                    break;
+                  }
                   if (agentResult.ok && agentResult.patches.length) {
                     impl = agentResult;
                     implRes = { ok: true, status: 200 };
@@ -1574,6 +1642,10 @@ jobs:
                 failureOutput = logs.join("\n").slice(0, 2000);
               }
 
+              if (aiQuotaExhausted && status !== "PASSED" && status !== "CANCELLED" && !/AI_PROVIDER_QUOTA_EXHAUSTED/.test(String(failureOutput || ""))) {
+                status = "BLOCKED";
+                failureOutput = `${quotaMessage()}\n${failureOutput || ""}`.slice(0, 3000);
+              }
               if (cancelled) status = "CANCELLED";
               if (status === "CANCELLED") {
                 const cancelRes = await fetchWithColdStartRetry(
