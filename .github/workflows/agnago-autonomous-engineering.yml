@@ -124,9 +124,16 @@ jobs:
           echo "java=${has_java}" >> "$GITHUB_OUTPUT"
           echo "go=$(test -f go.mod && echo yes || echo no)" >> "$GITHUB_OUTPUT"
           echo "dotnet=$(ls *.sln *.csproj 2>/dev/null | head -1 | grep -q . && echo yes || echo no)" >> "$GITHUB_OUTPUT"
-          echo "rust=$(test -f Cargo.toml && echo yes || echo no)" >> "$GITHUB_OUTPUT"
-          echo "php=$(test -f composer.json && echo yes || echo no)" >> "$GITHUB_OUTPUT"
-          echo "ruby=$(test -f Gemfile && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          has() { find . -maxdepth 3 -name "$1" -not -path '*/node_modules/*' -not -path '*/vendor/*' 2>/dev/null | head -1 | grep -q . && echo yes || echo no; }
+          echo "rust=$(has Cargo.toml)" >> "$GITHUB_OUTPUT"
+          echo "php=$(has composer.json)" >> "$GITHUB_OUTPUT"
+          echo "ruby=$(has Gemfile)" >> "$GITHUB_OUTPUT"
+          echo "elixir=$(has mix.exs)" >> "$GITHUB_OUTPUT"
+          echo "scala=$(has build.sbt)" >> "$GITHUB_OUTPUT"
+          pubspec=$(find . -maxdepth 3 -name pubspec.yaml -not -path '*/node_modules/*' 2>/dev/null | shallowest)
+          if [ -n "$pubspec" ] && grep -Eq '^\s*flutter:' "$pubspec"; then echo "flutter=yes" >> "$GITHUB_OUTPUT"; echo "dart=no" >> "$GITHUB_OUTPUT";
+          elif [ -n "$pubspec" ]; then echo "flutter=no" >> "$GITHUB_OUTPUT"; echo "dart=yes" >> "$GITHUB_OUTPUT";
+          else echo "flutter=no" >> "$GITHUB_OUTPUT"; echo "dart=no" >> "$GITHUB_OUTPUT"; fi
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -179,7 +186,28 @@ jobs:
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.3'
-          bundler-cache: true
+          bundler-cache: false
+
+      - name: Setup Elixir
+        if: steps.ecos.outputs.elixir == 'yes'
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: '27'
+          elixir-version: '1.17'
+
+      - name: Setup Dart
+        if: steps.ecos.outputs.dart == 'yes'
+        uses: dart-lang/setup-dart@v1
+
+      - name: Setup Flutter
+        if: steps.ecos.outputs.flutter == 'yes'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Setup sbt
+        if: steps.ecos.outputs.scala == 'yes'
+        uses: sbt/setup-sbt@v1
 
       - name: Run OIDC-authenticated autonomous engineering loop
         env:
@@ -926,9 +954,9 @@ jobs:
                 const e2eRe = /(^|\/)(cypress|e2e|playwright|integration-tests?)\/|\.cy\.[cm]?[jt]sx?$|\.e2e\.[cm]?[jt]sx?$/i;
                 const e2eTests = patchedPaths.filter((p) => e2eRe.test(p));
                 const appSources = patchedPaths.filter((p) =>
-                  /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|fs|rb|php|rs|swift)$/i.test(p) &&
+                  /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|fs|rb|php|rs|swift|ex|exs|dart|c|cc|cpp|cxx|h|hpp)$/i.test(p) &&
                   !/\.(test|spec)\./i.test(p) && !/\.ac-runner\./i.test(p) && !e2eRe.test(p) &&
-                  !/(_test\.go|_spec\.rb|Tests?\.(java|kt|cs|php))$|(^|\/)test_[^\/]*\.py$|_test\.py$|(^|\/)(tests?|__tests__|spec)\//i.test(p)
+                  !/(_test\.(go|exs|dart|c|cc|cpp)|_spec\.rb|(Tests?|Spec|Suite)\.(java|kt|cs|php|swift|scala))$|(^|\/)test_[^\/]*\.(py|c|cc|cpp)$|_test\.py$|(^|\/)(tests?|__tests__|spec|Tests)\//i.test(p)
                 );
                 // Verify-only is valid when code already present: tests + AC runner + layer probes without app source rewrite.
                 const verifyOnly =
@@ -946,7 +974,7 @@ jobs:
                 }
                 const nativeTests = patchedPaths.filter((p) =>
                   !/agnago-generated|\.ac-runner\.|^\.agnago\//i.test(p) && !e2eRe.test(p) &&
-                  (/(\.(test|spec)\.[cm]?[jt]sx?$)|(_test\.go$)|((^|\/)test_[^\/]*\.py$)|(_test\.py$)|(Tests?\.(java|kt|cs|php)$)|(_spec\.rb$)|(_test\.rb$)/.test(p) ||
+                  (/(\.(test|spec)\.[cm]?[jt]sx?$)|(_test\.go$)|((^|\/)test_[^\/]*\.py$)|(_test\.py$)|(Tests?\.(java|kt|cs|php|swift)$)|((Spec|Suite|Test)\.scala$)|(_spec\.rb$)|(_test\.rb$)|(_test\.exs$)|(_test\.dart$)|((^|\/)test_[^\/]*\.(c|cc|cpp)$)|(_test\.(c|cc|cpp)$)/.test(p) ||
                     /(^|\/)tests\/[^\/]+\.rs$/.test(p))
                 );
                 const hasGeneratedHarness = patchedPaths.some((p) => /\.ac-runner\.|agnago-generated|^\.agnago\//i.test(p));
@@ -963,7 +991,7 @@ jobs:
                     const timedOut = r.error && /ETIMEDOUT/.test(String(r.error.code || r.error.message));
                     return { ok: r.status === 0, code: timedOut ? 124 : (typeof r.status === "number" ? r.status : 1), out: (timedOut ? "TIMED OUT\n" : "") + out.slice(-3000) };
                   };
-                  const markers = ["package.json", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "setup.py", "requirements.txt", "pytest.ini", "Cargo.toml", "Gemfile", "composer.json"];
+                  const markers = ["package.json", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "setup.py", "requirements.txt", "pytest.ini", "Cargo.toml", "Gemfile", "composer.json", "mix.exs", "pubspec.yaml", "Package.swift", "build.sbt", "CMakeLists.txt"];
                   const ownerOf = (rel) => {
                     let dir = path.dirname(path.join(workRoot, rel));
                     while (dir.startsWith(workRoot)) {
@@ -1092,6 +1120,23 @@ jobs:
                       cmd = classes.length
                         ? `dotnet test --nologo --filter ${JSON.stringify(classes.map((c) => `FullyQualifiedName~${c}`).join("|"))}`
                         : null;
+                    } else if (g.marker === "mix.exs") {
+                      cmd = g.tests.length ? `mix local.hex --force --if-missing >/dev/null && mix deps.get && mix test ${q(g.tests)}` : null;
+                    } else if (g.marker === "pubspec.yaml") {
+                      const isFlutter = /^\s*flutter:/m.test(fs.readFileSync(path.join(g.dir, "pubspec.yaml"), "utf8"));
+                      cmd = g.tests.length
+                        ? (isFlutter ? `flutter pub get && flutter test ${q(g.tests)}` : `dart pub get && dart test ${q(g.tests)}`)
+                        : null;
+                    } else if (g.marker === "Package.swift") {
+                      const classes = g.tests.map((f) => path.basename(f).replace(/\.swift$/, ""));
+                      cmd = classes.length ? `swift test --filter ${JSON.stringify(classes.join("|"))}` : null;
+                    } else if (g.marker === "build.sbt") {
+                      const classes = g.tests.map((f) => "*" + path.basename(f).replace(/\.scala$/, ""));
+                      cmd = classes.length ? `sbt -batch ${JSON.stringify("testOnly " + classes.join(" "))}` : null;
+                    } else if (g.marker === "CMakeLists.txt") {
+                      cmd = g.tests.length
+                        ? "cmake -S . -B build-agnago -DBUILD_TESTING=ON && cmake --build build-agnago -j 4 && ctest --test-dir build-agnago --output-on-failure"
+                        : null;
                     }
                     if (!cmd) {
                       allOk = false;
@@ -1101,6 +1146,11 @@ jobs:
                     const r = runSh(cmd, g.dir, undefined, dbEnv);
                     executionLogs += `[native-test ${rootRel}] ${cmd}\nexit=${r.code}\n${r.out.slice(-1500)}\n`;
                     if (!r.ok) allOk = false;
+                    if (r.code === 127) {
+                      envBlocked = true;
+                      results.push({ root: rootRel, ecosystem: g.marker, testCommand: cmd, testExitCode: 127, status: "BLOCKED", note: `The test toolchain for ${g.marker} is not available on this runner (command not found), so tests could not run.\n${r.out.slice(-600)}` });
+                      continue;
+                    }
                     results.push({ root: rootRel, ecosystem: g.marker, buildSkipped: true, buildStatus: "NOT_APPLICABLE", testCommand: cmd, testExitCode: r.code, status: r.ok ? "PASSED" : "FAILED", testDatabases: started, newTests: g.tests, note: r.out.slice(-800) });
                     // Existing tests passing only proves nothing broke; the new behaviour needs its own executed test.
                     if (r.ok && g.sources.length && !g.tests.length) {
