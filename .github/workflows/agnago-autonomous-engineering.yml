@@ -466,6 +466,9 @@ jobs:
                   "- Find the code that implements this behaviour (use the repo map; ask to add files by exact path when you need them).",
                   "- Make the smallest correct change, following the existing code style and patterns.",
                   "- Add or update automated tests with the test framework this project already uses, next to its existing tests.",
+                  "- Cover every expected behaviour and acceptance criterion in the task with its own test case, including failure, retry and edge cases.",
+                  "- Tests must exercise real behaviour (render or call the changed code and assert outcomes), never search source text for keywords.",
+                  "- Edit files with SEARCH/REPLACE blocks; if a file you need is not in the chat yet, ask for it by exact path first.",
                   "- Do not edit .github/workflows, .env files, secrets, lockfiles or build output.",
                   "- Do not create documentation-only changes, placeholder files or tool-specific files.",
                   priorFailure ? `\nThe previous attempt failed verification. Fix the cause shown here:\n${String(priorFailure).slice(0, 4000)}` : ""
@@ -602,7 +605,7 @@ jobs:
                   },
                   2,
                   {
-                    // Server caps AI work at AGNAGO_IMPLEMENT_BUDGET_MS (360s); stay above it so a live request is never retried.
+                    // Server caps AI work at AGNAGO_IMPLEMENT_BUDGET_MS (270s), under the 300s Node fetch header timeout.
                     timeoutMs: 420000,
                     refreshOidc: () => getFreshOidcToken(cpUrl)
                   }
