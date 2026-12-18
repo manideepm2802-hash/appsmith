@@ -31,8 +31,11 @@ permissions:
 jobs:
   autonomous-verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
+      # Coding agent (Aider) makes the code change; model calls are proxied through AgnaGo with the customer's own AI key.
+      AGNAGO_AGENT: ${{ vars.AGNAGO_AGENT || '1' }}
+      AGNAGO_AGENT_TIMEOUT_MS: ${{ vars.AGNAGO_AGENT_TIMEOUT_MS || '1500000' }}
       # Optional customer runtime UI — when set, generated probes use CUSTOMER_RUNTIME_UI.
       AGNAGO_APP_BASE_URL: ${{ vars.AGNAGO_APP_BASE_URL || '' }}
       # Full polyglot verify (mvn/gradle/dotnet/ruby run real build + tests). Set repo var to 0 to opt out.
@@ -336,6 +339,7 @@ jobs:
               let lastProjectResults = [];
               let lastPatches = [];
               const sourceFiles = [];
+              const rankedPaths = [];
               collectSourceFiles(process.cwd(), sourceFiles, 0);
               // Prefer files matching requirement keywords (CSV/export/etc.) in huge monorepos.
               try {
@@ -385,6 +389,10 @@ jobs:
                     if (content.length <= 60000) hits.push({ path: rel, content });
                   } catch {}
                 }
+                for (const { rel } of scored) {
+                  if (rankedPaths.length >= 6) break;
+                  if (!/\.(test|spec)\.|__tests__|\/tests?\//i.test(rel)) rankedPaths.push(rel);
+                }
                 if (hits.length) {
                   const others = sourceFiles.filter((f) => !hits.some((h) => h.path === f.path)).slice(0, 8);
                   sourceFiles.length = 0;
@@ -392,6 +400,164 @@ jobs:
                 }
                 progress(`context: ${hits.length} requirement-matched files (keywords: ${[...freq.keys()].slice(0, 8).join(", ")}); top: ${hits.slice(0, 5).map((h) => h.path).join(", ")}`);
               } catch {}
+              // Coding agent (Aider) edits the repo in a real read-edit loop. Model calls go to the
+              // control plane with a task-scoped token; the customer provider key never reaches the runner.
+              const llmToken = String((acqData && acqData.llmToken) || "");
+              const agentEnabled = Boolean(llmToken) && String(process.env.AGNAGO_AGENT || "1") !== "0";
+              let agentUnavailable = false;
+              let agentBin = null;
+              const agentPaths = new Set();
+              const agentIgnoreRe = /(^|\/)(\.aider[^\/]*|node_modules|\.agnago|__pycache__|\.pytest_cache|\.gradle|target|dist|build|coverage)(\/|$)|\.(pyc|class|log)$/;
+              const agentProtectedRe = /^(\.git\/|\.github\/workflows\/)|(^|\/)\.env(\.[^\/]*)?$|\.pem$/;
+              if (!agentEnabled) progress(`coding agent disabled (${llmToken ? "AGNAGO_AGENT=0" : "control plane did not issue a model token"}); using single-shot AI patch`);
+              function ensureCodingAgent() {
+                if (agentBin !== null) return agentBin;
+                const venv = path.join(process.env.RUNNER_TEMP || "/tmp", "agnago-aider-venv");
+                const bin = path.join(venv, "bin", "aider");
+                try {
+                  if (!fs.existsSync(bin)) {
+                    progress("installing coding agent (aider-chat) in an isolated venv");
+                    execSync(`python -m venv "${venv}" && "${venv}/bin/pip" install -q --disable-pip-version-check aider-chat`, { stdio: "pipe", timeout: 900000, maxBuffer: 64 * 1024 * 1024 });
+                  }
+                  const ver = execSync(`"${bin}" --version`, { encoding: "utf8", timeout: 120000 }).trim();
+                  progress(`coding agent ready: ${ver}`);
+                  agentBin = bin;
+                } catch (e) {
+                  progress(`coding agent install failed: ${String((e && (e.stderr || e.message)) || e).slice(-500)}`);
+                  agentBin = "";
+                }
+                return agentBin;
+              }
+              function gitDirtyMap() {
+                const crypto = require("crypto");
+                const map = new Map();
+                let out = "";
+                try {
+                  out = execSync("git status --porcelain -uall -z", { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+                } catch {
+                  return map;
+                }
+                const parts = out.split("\0");
+                for (let i = 0; i < parts.length; i++) {
+                  const entry = parts[i];
+                  if (!entry || entry.length < 4) continue;
+                  const code = entry.slice(0, 2);
+                  const rel = entry.slice(3);
+                  if (code[0] === "R" || code[0] === "C") i++;
+                  let hash = "deleted";
+                  try {
+                    hash = crypto.createHash("sha1").update(fs.readFileSync(rel)).digest("hex");
+                  } catch {}
+                  map.set(rel, hash);
+                }
+                return map;
+              }
+              async function runCodingAgent(attempt, priorFailure) {
+                const bin = ensureCodingAgent();
+                if (!bin) return { ok: false, unavailable: true, error: "coding agent could not be installed", patches: [] };
+                const before = gitDirtyMap();
+                const msg = [
+                  "Implement the following task in this repository by changing the real application code.",
+                  "",
+                  "TASK:",
+                  String(process.env.TASK_DESCRIPTION || "").slice(0, 8000),
+                  "",
+                  "RULES:",
+                  "- Find the code that implements this behaviour (use the repo map; ask to add files by exact path when you need them).",
+                  "- Make the smallest correct change, following the existing code style and patterns.",
+                  "- Add or update automated tests with the test framework this project already uses, next to its existing tests.",
+                  "- Do not edit .github/workflows, .env files, secrets, lockfiles or build output.",
+                  "- Do not create documentation-only changes, placeholder files or tool-specific files.",
+                  priorFailure ? `\nThe previous attempt failed verification. Fix the cause shown here:\n${String(priorFailure).slice(0, 4000)}` : ""
+                ].join("\n");
+                const msgFile = path.join(process.env.OUT_DIR, `agent-task-${attempt}.md`);
+                fs.writeFileSync(msgFile, msg, "utf8");
+                const files = rankedPaths.filter((f) => fs.existsSync(f)).slice(0, 6);
+                const args = [
+                  "--model", process.env.AGNAGO_AGENT_MODEL_NAME || "openai/agnago-byok",
+                  "--edit-format", process.env.AGNAGO_AGENT_EDIT_FORMAT || "diff",
+                  "--no-stream", "--yes-always", "--no-auto-commits", "--no-dirty-commits", "--no-gitignore",
+                  "--no-check-update", "--analytics-disable", "--no-show-model-warnings", "--no-pretty",
+                  "--no-fancy-input", "--no-suggest-shell-commands", "--no-detect-urls", "--no-restore-chat-history",
+                  "--map-tokens", String(process.env.AGNAGO_AGENT_MAP_TOKENS || "2048"),
+                  "--timeout", "300",
+                  "--encoding", "utf-8",
+                  "--chat-history-file", path.join(process.env.OUT_DIR, `agent-chat-${attempt}.md`),
+                  "--input-history-file", path.join(process.env.OUT_DIR, "agent-input-history.txt"),
+                  "--message-file", msgFile,
+                  ...files
+                ];
+                const timeoutMs = Number(process.env.AGNAGO_AGENT_TIMEOUT_MS) || 25 * 60 * 1000;
+                progress(`attempt ${attempt}: coding agent working (timeout ${Math.round(timeoutMs / 60000)}m; starting files: ${files.join(", ") || "none, repo map only"})`);
+                args.unshift("--openai-api-base", `${cpUrl}/api/worker/llm/v1`, "--api-key", `openai=${llmToken}`);
+                const childEnv = { ...process.env, PYTHONIOENCODING: "utf-8", AIDER_ANALYTICS: "false" };
+                delete childEnv.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+                delete childEnv.ACTIONS_ID_TOKEN_REQUEST_URL;
+                delete childEnv.ACTIONS_RUNTIME_TOKEN;
+                const startedAt = Date.now();
+                const { spawn } = require("child_process");
+                const result = await new Promise((resolve) => {
+                  let tail = "";
+                  let child;
+                  try {
+                    child = spawn(bin, args, { cwd: process.cwd(), env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+                  } catch (e) {
+                    resolve({ code: -1, tail: String((e && e.message) || e) });
+                    return;
+                  }
+                  const onData = (d) => {
+                    const s = d.toString();
+                    tail = (tail + s).slice(-20000);
+                    for (const line of s.split("\n")) if (line.trim()) console.log(`[agent] ${line.slice(0, 400)}`);
+                  };
+                  child.stdout.on("data", onData);
+                  child.stderr.on("data", onData);
+                  const timer = setTimeout(() => {
+                    tail += "\n[agent timed out]";
+                    try { child.kill("SIGTERM"); } catch {}
+                  }, timeoutMs);
+                  const cancelPoll = setInterval(() => {
+                    if (cancelled) { try { child.kill("SIGTERM"); } catch {} }
+                  }, 2000);
+                  child.on("error", (e) => { tail += `\n${String((e && e.message) || e)}`; });
+                  child.on("close", (code) => {
+                    clearTimeout(timer);
+                    clearInterval(cancelPoll);
+                    resolve({ code, tail });
+                  });
+                });
+                const after = gitDirtyMap();
+                for (const [rel, hash] of after) {
+                  if (before.get(rel) === hash) continue;
+                  if (agentIgnoreRe.test(rel)) continue;
+                  if (agentProtectedRe.test(rel)) {
+                    progress(`coding agent touched protected path ${rel}; reverting it`);
+                    try { execSync(`git checkout -- "${rel.replace(/"/g, "")}"`, { stdio: "pipe" }); } catch { try { fs.unlinkSync(rel); } catch {} }
+                    continue;
+                  }
+                  if (hash === "deleted") continue;
+                  agentPaths.add(rel);
+                }
+                const patches = [];
+                for (const rel of agentPaths) {
+                  try {
+                    const st = fs.statSync(rel);
+                    if (!st.isFile() || st.size > 1000000) continue;
+                    const content = fs.readFileSync(rel, "utf8");
+                    if (content.includes("\u0000")) continue;
+                    patches.push({ relativePath: rel, content });
+                  } catch {}
+                }
+                const secs = Math.round((Date.now() - startedAt) / 1000);
+                progress(`attempt ${attempt}: coding agent finished in ${secs}s (exit ${result.code}); changed files: ${patches.map((p) => p.relativePath).join(", ") || "none"}`);
+                const tailText = String(result.tail || "").trim().slice(-1500);
+                return {
+                  ok: patches.length > 0,
+                  patches,
+                  explanation: `Coding agent edited ${patches.length} file(s) in ${secs}s.`,
+                  error: patches.length ? undefined : `agent exit ${result.code}: ${tailText.slice(-600)}`
+                };
+              }
               let executionLogs = "";
               for (let attempt = 1; attempt <= 2; attempt++) {
                 usedAttempt = attempt;
@@ -399,9 +565,26 @@ jobs:
                   status = "CANCELLED";
                   break;
                 }
+                let impl = null;
+                let implRes = null;
+                if (agentEnabled && !agentUnavailable) {
+                  const agentResult = await runCodingAgent(attempt, failureOutput);
+                  if (agentResult.ok && agentResult.patches.length) {
+                    impl = agentResult;
+                    implRes = { ok: true, status: 200 };
+                  } else {
+                    if (agentResult.unavailable) agentUnavailable = true;
+                    progress(`attempt ${attempt}: coding agent produced no usable change (${String(agentResult.error || "no edits").slice(0, 300)}); falling back to single-shot AI patch`);
+                  }
+                }
+                if (cancelled) {
+                  status = "CANCELLED";
+                  break;
+                }
+                if (!impl) {
                 progress(`attempt ${attempt}: requesting AI patch (${sourceFiles.length} context files)`);
                 const implStartedAt = Date.now();
-                const implRes = await fetchWithColdStartRetry(
+                implRes = await fetchWithColdStartRetry(
                   `${cpUrl}/api/worker/implement`,
                   {
                     method: "POST",
@@ -424,8 +607,9 @@ jobs:
                     refreshOidc: () => getFreshOidcToken(cpUrl)
                   }
                 );
-                const impl = await implRes.json().catch(() => ({}));
+                impl = await implRes.json().catch(() => ({}));
                 progress(`attempt ${attempt}: AI responded in ${Math.round((Date.now() - implStartedAt) / 1000)}s (HTTP ${implRes.status}, ${Array.isArray(impl.patches) ? impl.patches.length : 0} patches${impl.ok ? "" : `, error: ${String(impl.error || impl.explanation || "").slice(0, 200)}`})`);
+                }
                 if (!implRes.ok || !impl.ok) {
                   status = "FAILED";
                   failureOutput = String((impl && (impl.error || impl.explanation)) || `Implement failed: ${implRes.status}`).slice(0, 2000);
