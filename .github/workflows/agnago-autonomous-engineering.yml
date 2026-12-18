@@ -1,4 +1,4 @@
-name: AgnaGo Autonomous Engineering Worker
+﻿name: AgnaGo Autonomous Engineering Worker
 
 on:
   workflow_dispatch:
@@ -32,6 +32,15 @@ jobs:
   autonomous-verify:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # Optional customer runtime UI — when set, generated probes use CUSTOMER_RUNTIME_UI.
+      AGNAGO_APP_BASE_URL: ${{ vars.AGNAGO_APP_BASE_URL || '' }}
+      # Optional full polyglot verify (mvn/dotnet/etc). Default: honest NOT_EXECUTED for heavy stacks.
+      AGNAGO_POLYGLOT_FULL: ${{ vars.AGNAGO_POLYGLOT_FULL || '0' }}
+      # OIDC / time-budget guards (must match server/execution/oidcBudgetGuards.ts)
+      AGNAGO_OIDC_PROJECT_SCAN_MAX: '40'
+      AGNAGO_OIDC_CHANGE_SCOPED_MAX: '3'
+      AGNAGO_OIDC_SCAN_MAX_DEPTH: '5'
     steps:
       - name: Confirm authorized repository
         env:
@@ -480,8 +489,14 @@ jobs:
 
                 const projects = [];
                 const skipDirs = new Set(["node_modules", ".git", "dist", "build", "target", ".venv", "venv", "__pycache__", "e2e", "cypress", "playwright", "coverage", ".idea", ".mvn"]);
+                const OIDC_SCAN_MAX = Number(process.env.AGNAGO_OIDC_PROJECT_SCAN_MAX || 40);
+                const OIDC_DEPTH_MAX = Number(process.env.AGNAGO_OIDC_SCAN_MAX_DEPTH || 5);
+                let scanTruncated = false;
                 function scan(dir, rel, depth) {
-                  if (depth > 5 || projects.length >= 40) return;
+                  if (depth > OIDC_DEPTH_MAX || projects.length >= OIDC_SCAN_MAX) {
+                    if (projects.length >= OIDC_SCAN_MAX) scanTruncated = true;
+                    return;
+                  }
                   let entries = [];
                   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
                   const names = new Set(entries.map((e) => e.name));
@@ -516,15 +531,20 @@ jobs:
                     heavy = true;
                   } else if (names.has("pom.xml")) {
                     ecosystem = "java_maven";
-                    // Large monorepos (Appsmith-class): never full resolve/compile/test by default.
-                    // Smoke verifies the module exists; code patches still get scoped verify below.
-                    buildCmd = null;
-                    testCmd = "echo agnago-java-maven-smoke";
+                    // Prefer real tests when AGNAGO_POLYGLOT_FULL=1; otherwise mark NOT_EXECUTED (never echo-as-PASS).
+                    buildCmd = process.env.AGNAGO_POLYGLOT_FULL === "1" ? "mvn -B -q -DskipTests compile" : null;
+                    testCmd =
+                      process.env.AGNAGO_POLYGLOT_FULL === "1"
+                        ? "mvn -B -q test"
+                        : "bash -c \"echo AGNAGO_TEST_NOT_EXECUTED ecosystem=java_maven reason=HEAVY_DEFAULT >&2; exit 2\"";
                     heavy = true;
                   } else if (names.has("build.gradle") || names.has("build.gradle.kts")) {
                     ecosystem = "java_gradle";
-                    buildCmd = null;
-                    testCmd = "echo agnago-java-gradle-smoke";
+                    buildCmd = process.env.AGNAGO_POLYGLOT_FULL === "1" ? "gradle testClasses" : null;
+                    testCmd =
+                      process.env.AGNAGO_POLYGLOT_FULL === "1"
+                        ? "gradle test"
+                        : "bash -c \"echo AGNAGO_TEST_NOT_EXECUTED ecosystem=java_gradle reason=HEAVY_DEFAULT >&2; exit 2\"";
                     heavy = true;
                   } else if (names.has("go.mod")) {
                     ecosystem = "go";
@@ -536,16 +556,25 @@ jobs:
                     testCmd = "cargo test";
                   } else if (names.has("composer.json")) {
                     ecosystem = "php";
-                    testCmd = names.has("artisan") ? "php artisan test" : "echo agnago-php-smoke";
+                    testCmd =
+                      names.has("artisan")
+                        ? "php artisan test"
+                        : "bash -c \"echo AGNAGO_TEST_NOT_EXECUTED ecosystem=php reason=NO_ARTISAN >&2; exit 2\"";
                     heavy = true;
                   } else if (names.has("Gemfile")) {
                     ecosystem = "ruby";
-                    testCmd = "echo agnago-ruby-smoke";
+                    testCmd =
+                      process.env.AGNAGO_POLYGLOT_FULL === "1"
+                        ? "bundle exec rspec || bundle exec rake test"
+                        : "bash -c \"echo AGNAGO_TEST_NOT_EXECUTED ecosystem=ruby reason=HEAVY_DEFAULT >&2; exit 2\"";
                     heavy = true;
                   } else if ([...names].some((n) => n.endsWith(".csproj") || n.endsWith(".sln"))) {
                     ecosystem = "dotnet";
-                    buildCmd = null;
-                    testCmd = "echo agnago-dotnet-smoke";
+                    buildCmd = process.env.AGNAGO_POLYGLOT_FULL === "1" ? "dotnet build" : null;
+                    testCmd =
+                      process.env.AGNAGO_POLYGLOT_FULL === "1"
+                        ? "dotnet test --no-restore"
+                        : "bash -c \"echo AGNAGO_TEST_NOT_EXECUTED ecosystem=dotnet reason=HEAVY_DEFAULT >&2; exit 2\"";
                     heavy = true;
                   }
                   if (ecosystem) projects.push({ root: rel || ".", absDir: dir, ecosystem, buildCmd, testCmd, heavy });
@@ -597,14 +626,23 @@ jobs:
                   if (ranked.length) toVerify = ranked.map((r) => r.proj);
                 }
                 // Prefer running generated unit tests when present (coding product path).
-                const generatedTests = patchedPaths.filter((p) => /\.(test|spec)\.[jt]sx?$/i.test(p));
+                const generatedTests = patchedPaths.filter((p) => /\.(test|spec)\.(cjs|mjs|[jt]sx?)$/i.test(p));
                 const appSources = patchedPaths.filter((p) =>
-                  /\.(ts|tsx|js|jsx|java|py|go|cs)$/i.test(p) && !/\.(test|spec)\./i.test(p)
+                  /\.(ts|tsx|js|jsx|java|py|go|cs)$/i.test(p) && !/\.(test|spec)\./i.test(p) && !/\.ac-runner\./i.test(p)
                 );
-                if (codingReq && patchedPaths.length > 0 && appSources.length === 0 && generatedTests.length === 0) {
+                // Verify-only is valid when code already present: tests + AC runner + layer probes without app source rewrite.
+                const verifyOnly =
+                  patchedPaths.length > 0 &&
+                  appSources.length === 0 &&
+                  (generatedTests.length > 0 ||
+                    patchedPaths.some((p) => /\.ac-runner\.(cjs|mjs|js)$/i.test(p) || /\.agnago-ui-playwright\./i.test(p) || /agnago-(api|db)-probe\./i.test(p)));
+                if (codingReq && patchedPaths.length > 0 && appSources.length === 0 && generatedTests.length === 0 && !verifyOnly) {
                   status = "FAILED";
-                  failureOutput = "CODING_STORY_NO_APPLICATION_PATCH: coding story must change application source (not docs-only).".slice(0, 2000);
+                  failureOutput = "CODING_STORY_NO_APPLICATION_PATCH: coding story must change application source or ship verification probes (AC/UI/API/DB).".slice(0, 2000);
                   break;
+                }
+                if (verifyOnly) {
+                  executionLogs += "VERIFY_ONLY: code already present / verification probes only (no application source rewrite)\n";
                 }
                 const acRunners = patchedPaths.filter((p) => /\.ac-runner\.(cjs|mjs|js)$/i.test(p));
                 const layerProbeFiles = patchedPaths.filter((p) =>
@@ -628,27 +666,82 @@ jobs:
                   const outs = [];
                   // Never npm-install Appsmith-class monorepos here — that burns the OIDC window.
                   // Only zero-install AC runners prove acceptance on Actions.
-                  const runners = acRunners.slice(0, 8);
+                  // No silent AC runner cap — run all discovered runners; log accounting.
+                  const runners = acRunners;
+                  executionLogs += `AGNAGO_SCENARIO_ACCOUNTING kind=ac_runners total=${runners.length} truncated=false\n`;
                   if (runners.length === 0) {
-                    // Application + jest / layer probes without ac-runner: verify files on disk, then run layer probes below.
+                    // No *.ac-runner: still try zero-install node --test / python runner. Never treat NOT_EXECUTED as PASS.
                     const missing = patchedPaths.filter((rel) => !fs.existsSync(path.join(workRoot, rel)));
                     if (missing.length) {
                       status = "FAILED";
                       failureOutput = `Patched files missing: ${missing.join(", ")}`.slice(0, 2000);
                       break;
                     }
-                    lastProjectResults = [{
-                      root: ".",
-                      ecosystem: "generated_tests_no_runner",
-                      buildSkipped: true,
-                      buildStatus: "NOT_APPLICABLE",
-                      testCommand: "echo agnago-need-ac-runner",
-                      testExitCode: 0,
-                      status: "PASSED",
-                      patchedFiles: patchedPaths.slice(0, 20),
-                      note: "Jest/layer probes present; AC runner missing — files on disk verified. Prefer *.ac-runner.cjs for unit proof."
-                    }];
-                    executionLogs += "generated tests on disk; skipped npm/jest to avoid OIDC expiry; continuing layer probes\n";
+                    let executed = false;
+                    let nodeTestOk = true;
+                    const nodeTests = generatedTests.filter((p) => /\.(test|spec)\.(cjs|mjs|js)$/i.test(p));
+                    for (const rel of nodeTests.slice(0, 12)) {
+                      const abs = path.join(workRoot, rel);
+                      let run = softExecLocal(`node --test "${abs}"`, workRoot, 120000);
+                      if (!run.ok && /Cannot use import statement|ERR_REQUIRE_ESM|Must use import/i.test(run.out || "")) {
+                        run = softExecLocal(`node --experimental-default-type=module --test "${abs}"`, workRoot, 120000);
+                      }
+                      outs.push(`[node --test ${rel}] exit=${run.code} ${String(run.out || "").slice(0, 240)}`);
+                      executed = true;
+                      if (!run.ok) nodeTestOk = false;
+                    }
+                    const pyRunners = patchedPaths.filter((p) => /agnago_generated_ac_runner\.py$/i.test(p));
+                    for (const rel of pyRunners.slice(0, 4)) {
+                      const run = softExecLocal(`python "${rel}"`, workRoot, 90000);
+                      outs.push(`[python-ac-runner ${rel}] exit=${run.code} ${String(run.out || "").slice(0, 240)}`);
+                      executed = true;
+                      if (!run.ok) nodeTestOk = false;
+                    }
+                    if (executed && nodeTestOk) {
+                      lastProjectResults = [{
+                        root: ".",
+                        ecosystem: "generated_node_test",
+                        buildSkipped: true,
+                        buildStatus: "NOT_APPLICABLE",
+                        testCommand: nodeTests[0] ? `node --test ${nodeTests[0]}` : (pyRunners[0] ? `python ${pyRunners[0]}` : "node --test"),
+                        testExitCode: 0,
+                        status: "PASSED",
+                        patchedFiles: patchedPaths.slice(0, 20),
+                        note: outs.join(" | ").slice(0, 800)
+                      }];
+                      testsOk = true;
+                      executionLogs += "zero-install generated tests executed without ac-runner\n";
+                    } else if (executed && !nodeTestOk) {
+                      testsOk = false;
+                      lastProjectResults = [{
+                        root: ".",
+                        ecosystem: "generated_node_test",
+                        buildSkipped: true,
+                        buildStatus: "NOT_APPLICABLE",
+                        testCommand: nodeTests[0] ? `node --test ${nodeTests[0]}` : "generated-test",
+                        testExitCode: 1,
+                        status: "FAILED",
+                        patchedFiles: patchedPaths.slice(0, 20),
+                        note: outs.join(" | ").slice(0, 800)
+                      }];
+                      failureOutput = ("Generated tests failed:\n" + outs.join("\n")).slice(0, 2000);
+                      executionLogs += outs.join("\n") + "\n";
+                    } else {
+                      testsOk = false;
+                      lastProjectResults = [{
+                        root: ".",
+                        ecosystem: "generated_tests_no_runner",
+                        buildSkipped: true,
+                        buildStatus: "NOT_APPLICABLE",
+                        testCommand: "bash -c \"echo AGNAGO_TEST_NOT_EXECUTED reason=NEED_AC_RUNNER >&2; exit 2\"",
+                        testExitCode: 2,
+                        status: "NOT_EXECUTED",
+                        patchedFiles: patchedPaths.slice(0, 20),
+                        note: "No AC runner and zero-install node --test could not execute. NOT a PASS."
+                      }];
+                      failureOutput = "AGNAGO_TEST_NOT_EXECUTED reason=NEED_AC_RUNNER — refusing PASS without executed tests.";
+                      executionLogs += "generated tests on disk but not executed; refusing PASS\n";
+                    }
                   } else {
                     for (const rel of runners) {
                       const abs = path.join(workRoot, rel);
@@ -666,7 +759,8 @@ jobs:
                       testExitCode: testsOk ? 0 : 1,
                       status: testsOk ? "PASSED" : "FAILED",
                       patchedFiles: patchedPaths.slice(0, 20),
-                      note: outs.join(" | ").slice(0, 800)
+                      note: outs.join(" | ").slice(0, 800),
+                      scenarioAccounting: { total: runners.length, returned: runners.length, truncated: false }
                     }];
                     executionLogs += outs.join("\n") + "\n";
                   }
@@ -694,7 +788,9 @@ jobs:
                     process.env.AGNAGO_PLAYWRIGHT_MODULE_DIR = pwDir;
                     let uiOk = instPkg.ok;
                     let shotCount = 0;
-                    for (const rel of uiProbes.slice(0, 4)) {
+                    // No silent UI probe cap — run all; record accounting.
+                    executionLogs += `AGNAGO_SCENARIO_ACCOUNTING kind=ui_probes total=${uiProbes.length} truncated=false evidenceClass=HARNESS_OR_CUSTOMER\n`;
+                    for (const rel of uiProbes) {
                       const abs = path.join(workRoot, rel);
                       if (!fs.existsSync(abs)) { uiOk = false; outs.push(`missing ui probe ${rel}`); continue; }
                       const run = softExecLocal(`node "${abs}"`, workRoot, 180000);
@@ -805,7 +901,12 @@ jobs:
                 }
                 if (toVerify.length === 0) toVerify = projects.filter((p) => p.root === ".");
                 if (toVerify.length === 0) toVerify = [projects[0]];
-                toVerify = toVerify.slice(0, 3);
+                {
+                  const CHANGE_MAX = Number(process.env.AGNAGO_OIDC_CHANGE_SCOPED_MAX || 3);
+                  const totalCandidates = toVerify.length;
+                  toVerify = toVerify.slice(0, CHANGE_MAX);
+                  executionLogs += `AGNAGO_OIDC_BUDGET projectScanMax=${OIDC_SCAN_MAX} scanTruncated=${scanTruncated} projects=${projects.length} changeScopedMax=${CHANGE_MAX} changeScopedTotal=${totalCandidates} changeScopedReturned=${toVerify.length} truncated=${totalCandidates > CHANGE_MAX}\n`;
+                }
 
                 let allPassed = true;
                 let blocked = false;
