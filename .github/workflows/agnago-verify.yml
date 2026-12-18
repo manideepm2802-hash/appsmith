@@ -16,6 +16,21 @@ on:
         required: false
         default: verify
         type: string
+      commit_sha:
+        description: Optional authorized commit SHA (dispatch ref used when empty)
+        required: false
+        default: ''
+        type: string
+      run_context_url:
+        description: Optional AgnaGo run context URL
+        required: false
+        default: ''
+        type: string
+      agnago_public_base_url:
+        description: Optional AgnaGo public control-plane base URL
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -32,6 +47,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          # Use the workflow_dispatch ref (default branch tip). Do not force ref=HEAD /
+          # empty commit_sha — that fails checkout before install/verify can run.
           persist-credentials: false
 
       - name: Initialize evidence directory
@@ -40,6 +57,9 @@ jobs:
           AGNAGO_RUN_ID: ${{ inputs.agnago_run_id }}
           AGNAGO_REUSABLE_SHA: 714a1c3d38f1934e8f437577bb12d180612df073
           AGNAGO_EXEC_MODE: ${{ inputs.execution_mode }}
+          AGNAGO_COMMIT_SHA: ${{ inputs.commit_sha }}
+          AGNAGO_RUN_CONTEXT_URL: ${{ inputs.run_context_url }}
+          AGNAGO_PUBLIC_BASE_URL: ${{ inputs.agnago_public_base_url }}
         run: |
           mkdir -p .agnago-actions/reports
           python3 - <<'PY'
@@ -224,7 +244,12 @@ jobs:
               else:
                   has_build = isinstance(scripts_dict.get("build"), str) and bool(scripts_dict["build"].strip())
                   if exec_mode == "build_verify" and not has_build:
-                      status, reason, exit_code = "BLOCKED", "BUILD_SCRIPT_MISSING_FOR_BUILD_VERIFY", 2
+                      # Honest NOT_APPLICABLE — many Node fixtures only ship start/test.
+                      evidence["stages"]["build"] = {
+                          "status": "NOT_APPLICABLE",
+                          "reason": "NO_BUILD_SCRIPT",
+                      }
+                      flush_evidence()
                   should_build = status == "PASS" and has_build and (exec_mode == "build_verify" or (has_e2e_test and isinstance(scripts_dict.get("start"), str) and bool(scripts_dict["start"].strip())))
                   if should_build:
                       b_rc, b_out = run_argv(["npm", "run", "build"])
