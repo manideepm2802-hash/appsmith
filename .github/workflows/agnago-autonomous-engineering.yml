@@ -547,12 +547,19 @@ jobs:
               let aiQuotaExhausted = false;
               // Existing protections in the components the task names, so the agent checks them before adding new ones.
               const safeguardNotes = [];
+              const scopeComponents = [];
+              const scopeDirs = [];
               try {
                 const reqText = String(process.env.TASK_DESCRIPTION || "");
                 const comps = [...new Set((reqText.match(/\b[A-Z][A-Za-z0-9]+\s+(widget|component|screen|page|form|modal|button)s?\b/g) || []).map((m) => m.split(/\s+/)[0]).filter((n) => !/^(The|A|An|This|That|These|Those|Each|Every|Any|All|No|When|If|While|Once|Multiple|Existing|New|Other|Same|Its|Their|Our|Your|Some|Only)$/.test(n)))].slice(0, 3);
                 const guardRe = /\b(isLoading|loading|disabled|isDisabled|debounce|throttle|inFlight|inProgress|isExecuting|isSubmitting|isPending)\b\s*[:=]/;
+                scopeComponents.push(...comps);
                 for (const comp of comps) {
                   const compRe = new RegExp("(^|/)" + comp + "(Widget|Component)?/", "i");
+                  for (const f of trackedFiles) {
+                    const m = f.match(new RegExp("^(.*?(^|/)" + comp + "(Widget|Component)?/)", "i"));
+                    if (m && !scopeDirs.includes(m[1]) && scopeDirs.length < 8) scopeDirs.push(m[1]);
+                  }
                   const widgetRe = new RegExp("(^|/)" + comp + "(Widget|Component)/", "i");
                   const files = trackedFiles
                     .filter((f) => compRe.test(f) && /\.(tsx?|jsx?|vue|svelte|py|java|kt)$/.test(f) && !agentTestRe.test(f) && !/\.(stories|story|styles?|styled)\.[jt]sx?$/i.test(f))
@@ -719,7 +726,9 @@ jobs:
                   "- Unit or integration tests the project test runner executes; not end-to-end browser specs.",
                   "- Create a new file with a SEARCH/REPLACE block whose SEARCH section is empty.",
                   "- Do not edit .github/workflows, .env files, lockfiles, package.json or version pins.",
-                  priorFailure ? `\nThe previous verification output was:\n${String(priorFailure).slice(0, 3000)}` : ""
+                  "- A mock only counts if the code under test really calls it: before passing a jest.fn as a prop or argument, find in the component source the exact function it calls (for example a base-class method such as super.executeAction) and mock that one instead.",
+                  "- Never delete, skip (.skip, xit, todo), focus (.only) or weaken existing tests or assertions, and never change test configuration to ignore tests.",
+                  priorFailure ? `\nThe previous verification output was (every MUST ADDRESS item must be fixed):\n${String(priorFailure).slice(0, 5000)}` : ""
                 ].join("\n") : [
                   "Implement the following task in this repository by changing the real application code.",
                   "",
@@ -740,9 +749,12 @@ jobs:
                   "- Before adding new protection, read the existing safeguards listed below and the callers of the function you change. If the existing behaviour already satisfies the requirement, do not change application code; add tests that prove it.",
                   "- Keep the change inside the component the task names. Do not add process-wide (module-level) guards, caches or flags to shared code paths that serve other components. If shared code must change, key state per component instance and never by values that can be undefined.",
                   "- Tests must mock dependencies by function or module (jest.mock / vi.mock / matchers.call.fn), never with placeholder arguments, and must never call a mock while configuring it.",
-                  safeguardNotes.length ? `\nEXISTING SAFEGUARDS IN THE REPOSITORY (inspect before changing):\n${safeguardNotes.join("\n")}` : "",
+                  "- Never delete, skip (.skip, xit, todo), focus (.only) or weaken existing tests or assertions, and never change test configuration to ignore tests.",
+                  "- A mock only counts if the code under test really calls it: find in the source the exact function the code calls (for example a base-class method such as super.executeAction) and mock that one.",
+                  scopeComponents.length ? `\nSCOPE CONTRACT (enforced before tests run):\n- Requested component(s): ${scopeComponents.join(", ")}.\n- Behaviour changes belong in: ${scopeDirs.join(", ") || scopeComponents.map((c) => c + "Widget/ or " + c + "/").join(", ")}.\n- Changes to shared code (sagas, services, utilities, base classes) that add early returns, skips or module-level state are rejected without running tests, because they change behaviour for every other component.` : "",
+                  safeguardNotes.length ? `\nEXISTING SAFEGUARDS IN THE REPOSITORY (inspect before changing):\n${safeguardNotes.join("\n")}\nIf you add another guard, one of your new tests must fail on the original code (AgnaGo re-runs your new tests against the original code to check). If the existing safeguards already prevent the problem, change no application code and add tests that prove it.` : "",
                   resumeNote ? `\n${resumeNote}` : "",
-                  priorFailure ? `\nThe previous attempt failed verification. Fix the cause shown here:\n${String(priorFailure).slice(0, 4000)}` : "",
+                  priorFailure ? `\nThe previous attempt failed verification. Fix the cause shown here. Every MUST ADDRESS item must be resolved in this attempt; the run stops if none of them are:\n${String(priorFailure).slice(0, 6000)}` : "",
                   priorFailure ? "If the failing test is one you wrote, compare it with the read-only example tests in the chat and copy how they build the store/state, providers and mocks instead of inventing your own setup." : ""
                 ].join("\n");
                 const suffix = testsFor ? `${attempt}-tests` : `${attempt}`;
@@ -888,7 +900,46 @@ jobs:
                 };
               }
               // Re-run pre-existing failing tests on the original code to tell regressions from baseline failures.
-              function baselineCheck(failing) {
+              // Re-run the new tests against the original application code: a failure there proves the
+              // existing protection is insufficient; a pass means the change adds nothing the tests can see.
+              function reproduceOnBaseline(runs, runSh) {
+                const codeRe3 = /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|rb|php|rs|swift|dart)$/i;
+                const appChanged = [...agentPaths].filter((p) => codeRe3.test(p) && !agentTestRe.test(p) && fs.existsSync(p));
+                const groupsWithTests = runs.filter((x) => x.g.tests.length);
+                if (!appChanged.length || !groupsWithTests.length) return null;
+                const backup = new Map();
+                for (const p of appChanged) backup.set(p, fs.readFileSync(p));
+                let ran = false;
+                let reproduced = false;
+                let inconclusive = false;
+                try {
+                  for (const p of appChanged) {
+                    if (trackedFiles.includes(p)) execSync(`git checkout HEAD -- "${p.replace(/"/g, "")}"`, { stdio: "pipe" });
+                    else fs.unlinkSync(p);
+                  }
+                  for (const x of groupsWithTests) {
+                    const runner = /\bvitest\b/.test(x.cmd) ? "npx vitest run" : /\bjest\b/.test(x.cmd) ? "npx jest --ci" : /pytest/.test(x.cmd) ? "python -m pytest -q" : null;
+                    if (!runner) continue;
+                    const b = runSh(`${runner} ${x.g.tests.slice(0, 10).map((f) => JSON.stringify(f)).join(" ")}`, x.g.dir, 900000);
+                    ran = true;
+                    const text = String(b.full || b.out);
+                    progress(`new tests on the original code: exit ${b.code}`);
+                    if (b.ok) continue;
+                    if (/Cannot find module|does not provide an export|is not exported|SyntaxError|TS\d{4}:|is not a function|ReferenceError|ImportError|ModuleNotFoundError/.test(text)) inconclusive = true;
+                    else reproduced = true;
+                  }
+                } catch (e) {
+                  inconclusive = true;
+                  progress(`baseline reproduction failed: ${String((e && e.message) || e).slice(0, 200)}`);
+                } finally {
+                  for (const [p, buf] of backup) {
+                    try { fs.mkdirSync(path.dirname(p) || ".", { recursive: true }); fs.writeFileSync(p, buf); } catch {}
+                  }
+                }
+                if (!ran) return null;
+                return reproduced ? "reproduced" : inconclusive ? "inconclusive" : "not_reproduced";
+              }
+              function baselineCheck(failing, runSh) {
                 const failed = [];
                 const byGroup = new Map();
                 for (const f of failing) {
@@ -928,12 +979,41 @@ jobs:
                 try {
                   const codeRe2 = /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|rb|php|rs|swift|dart)$/i;
                   const paths = [...agentPaths].filter((p) => codeRe2.test(p) && fs.existsSync(p));
-                  const tests = paths.filter((p) => agentTestRe.test(p)).slice(0, 10).map((p) => ({ path: p, content: fs.readFileSync(p, "utf8").slice(0, 150000) }));
+                  const headText = (p) => {
+                    try { return execSync(`git show HEAD:"${p.replace(/"/g, "")}"`, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).slice(0, 150000); } catch { return null; }
+                  };
+                  const tests = paths.filter((p) => agentTestRe.test(p)).slice(0, 10).map((p) => ({ path: p, original: headText(p), content: fs.readFileSync(p, "utf8").slice(0, 150000) }));
                   const changes = paths.filter((p) => !agentTestRe.test(p)).slice(0, 10).map((p) => {
-                    let original = null;
-                    try { original = execSync(`git show HEAD:"${p.replace(/"/g, "")}"`, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).slice(0, 150000); } catch {}
-                    return { path: p, original, updated: fs.readFileSync(p, "utf8").slice(0, 150000) };
+                    return { path: p, original: headText(p), updated: fs.readFileSync(p, "utf8").slice(0, 150000) };
                   });
+                  let deletedFiles = [];
+                  try { deletedFiles = execSync("git diff --name-only --diff-filter=D HEAD", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 50); } catch {}
+                  // Real modules the tests mock, provide or render, so the control plane can compare mocks with real signatures.
+                  const resolveSpec = (fromFile, spec) => {
+                    const exts = ["", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.js"];
+                    if (spec.startsWith(".")) {
+                      const base = path.posix.normalize(path.posix.join(path.posix.dirname(fromFile), spec));
+                      for (const e of exts) if (fs.existsSync(base + e) && fs.statSync(base + e).isFile()) return base + e;
+                      return null;
+                    }
+                    if (/^@?[\w-]+$/.test(spec) || spec.startsWith("@")) return null;
+                    for (const e of exts) { const hit = trackedFiles.find((f) => f.endsWith("/" + spec + e)); if (hit) return hit; }
+                    return null;
+                  };
+                  const depPaths = [];
+                  for (const t of tests) {
+                    const c = t.content;
+                    const used = new Set([...c.matchAll(/(?:^|[^\w.$])call\s*\(\s*([\w$]+)/g)].map((m) => m[1]));
+                    for (const m of c.matchAll(/(?:jest|vi)\.mock\s*\(\s*[\x22\x27\x60]([^\x22\x27\x60]+)[\x22\x27\x60]/g)) depPaths.push(resolveSpec(t.path, m[1]));
+                    for (const m of c.matchAll(/import\s+(?:([\w$]+)|\*\s+as\s+([\w$]+)|\{([^}]*)\})(?:\s*,\s*\{[^}]*\})?\s+from\s+[\x22\x27\x60]([^\x22\x27\x60]+)[\x22\x27\x60]/g)) {
+                      const names = [m[1], m[2], ...String(m[3] || "").split(",").map((s) => s.trim().split(/\s+as\s+/).pop())].filter(Boolean);
+                      if (m[4].startsWith(".") || names.some((n) => used.has(n))) depPaths.push(resolveSpec(t.path, m[4]));
+                    }
+                  }
+                  const dependencies = [...new Set(depPaths.filter(Boolean))]
+                    .filter((p) => !changes.some((c) => c.path === p) && !tests.some((t) => t.path === p))
+                    .slice(0, 6)
+                    .map((p) => ({ path: p, content: fs.readFileSync(p, "utf8").slice(0, 150000) }));
                   const examples = [...new Set(changes.flatMap((c) => nearbyTests(c.path)))]
                     .filter((f) => !tests.some((t) => t.path === f))
                     .slice(0, 3)
@@ -941,14 +1021,15 @@ jobs:
                   const res = await fetch(`${cpUrl}/api/worker/review`, {
                     method: "POST",
                     headers: { "Content-Type": "application/json", authorization: `Bearer ${llmToken}` },
-                    body: JSON.stringify({ attempt: usedAttempt, requirement: String(process.env.TASK_DESCRIPTION || "").slice(0, 8000), changes, tests, examples, existingSafeguards: safeguardNotes, ...extra })
+                    body: JSON.stringify({ attempt: usedAttempt, runId: String(process.env.GITHUB_RUN_ID || ""), requirement: String(process.env.TASK_DESCRIPTION || "").slice(0, 8000), changes, tests, examples, dependencies, deletedFiles, existingSafeguards: safeguardNotes, ...extra })
                   });
                   const data = await res.json().catch(() => ({}));
                   if (!res.ok || !data || !data.verdict) {
                     progress(`review unavailable (HTTP ${res.status}); using test results only`);
                     return null;
                   }
-                  progress(`review of attempt ${usedAttempt}: ${data.verdict}${data.category ? " / " + data.category : ""}; findings: ${(data.findings || []).map((f) => f.code).join(", ") || "none"}`);
+                  const stageLabel = data.stage === "pre-test" ? "pre-test review" : "review";
+                  progress(`${stageLabel} of attempt ${usedAttempt}: ${data.verdict}${data.category ? " / " + data.category : ""}; findings: ${(data.findings || []).map((f) => f.code).join(", ") || "none"}${data.stop ? "; stop: " + data.stopReason : ""}`);
                   return data;
                 } catch (e) {
                   progress(`review unavailable: ${String((e && e.message) || e).slice(0, 200)}`);
@@ -1303,6 +1384,21 @@ jobs:
                 );
                 const hasGeneratedHarness = patchedPaths.some((p) => /\.ac-runner\.|agnago-generated|^\.agnago\//i.test(p));
                 if (!hasGeneratedHarness && (nativeTests.length > 0 || appSources.length > 0 || e2eTests.length > 0)) {
+                  // Out-of-scope or structurally invalid changes go back to the agent before any test run.
+                  const pre = await requestReview({ stage: "pre-test", testsExecuted: false, testsPassed: false });
+                  if (pre && pre.rejectBeforeTests) {
+                    lastReview = { attempt: usedAttempt, stage: "pre-test", verdict: pre.verdict, verdictReason: pre.verdictReason, category: null, findings: pre.findings, unresolved: pre.unresolved, stop: pre.stop, stopReason: pre.stopReason };
+                    lastProjectResults = [{ root: ".", ecosystem: "review", testCommand: "AgnaGo pre-test review", testExitCode: 2, status: "REJECTED_BEFORE_TESTS", note: pre.guidance }];
+                    testExitCode = 1;
+                    status = "FAILED";
+                    failureOutput = pre.guidance.slice(0, 6000);
+                    if (pre.stop) {
+                      progress(`stopping: ${pre.stopReason}; the previous review findings were not addressed`);
+                      break;
+                    }
+                    progress(`attempt ${usedAttempt}: change rejected before tests; sending the review findings back to the agent`);
+                    continue;
+                  }
                   const { spawnSync } = require("child_process");
                   const runSh = (cmd, cwd, timeoutMs, extraEnv) => {
                     progress(`$ (${path.relative(workRoot, cwd) || "."}) ${cmd}`);
@@ -1498,15 +1594,18 @@ jobs:
                       for (const m of text.matchAll(/^\s*FAIL\s+(\S+\.[cm]?[jt]sx?)/gm)) failing.push({ x, file: m[1] });
                       for (const m of text.matchAll(/^\s*(?:FAILED|ERROR)\s+([^\s:]+\.py)::/gm)) failing.push({ x, file: m[1] });
                     }
-                    const baselineFailed = failing.length ? baselineCheck(failing) : [];
+                    const baselineFailed = failing.length ? baselineCheck(failing, runSh) : [];
+                    const allRunsPassed = runs.every((x) => x.r.ok);
+                    const safeguardEvidence = allRunsPassed && safeguardNotes.length ? reproduceOnBaseline(runs, runSh) : null;
                     review = await requestReview({
                       testsExecuted: true,
-                      testsPassed: runs.every((x) => x.r.ok),
+                      testsPassed: allRunsPassed,
                       testOutput: runs.map((x) => `[${x.rootRel}] ${x.cmd}\nexit=${x.r.code}\n${String(x.r.full || x.r.out).slice(-25000)}`).join("\n").slice(-60000),
-                      baselineFailedFiles: baselineFailed
+                      baselineFailedFiles: baselineFailed,
+                      safeguardEvidence
                     });
                     if (review) {
-                      lastReview = { attempt: usedAttempt, verdict: review.verdict, verdictReason: review.verdictReason, category: review.category, categoryReason: review.categoryReason, findings: review.findings, baselineFailedFiles: baselineFailed };
+                      lastReview = { attempt: usedAttempt, stage: "post-test", verdict: review.verdict, verdictReason: review.verdictReason, category: review.category, categoryReason: review.categoryReason, findings: review.findings, baselineFailedFiles: baselineFailed, safeguardEvidence, failureBreakdown: review.failureBreakdown, unresolved: review.unresolved, stop: review.stop, stopReason: review.stopReason };
                       if (review.verdict !== "PASS" && allOk) {
                         allOk = false;
                         results.push({ root: ".", ecosystem: "review", testCommand: "AgnaGo review", testExitCode: 2, status: review.verdict === "TEST_NOT_VALID" ? "TEST_NOT_VALID" : `REVIEW_${review.verdict}`, note: review.guidance });
@@ -1527,7 +1626,12 @@ jobs:
                     .join("\n")
                     .slice(0, 4000);
                   if (review) {
-                    failureOutput = `${review.guidance}\n\n${failureOutput}`.slice(0, 6000);
+                    failureOutput = `${review.guidance}\n\n${failureOutput}`.slice(0, 8000);
+                    if (review.stop) {
+                      status = "FAILED";
+                      progress(`stopping: ${review.stopReason}; another attempt would repeat the same failure`);
+                      break;
+                    }
                     if (!review.retryable) {
                       status = ["PROVIDER_QUOTA_EXHAUSTED", "DEPENDENCY_OR_ENVIRONMENT_ERROR", "INFRASTRUCTURE_FAILURE"].includes(review.category) ? "BLOCKED" : "FAILED";
                       progress(`stopping: ${review.category || review.verdict} is not something another attempt can fix`);
