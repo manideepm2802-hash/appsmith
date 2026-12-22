@@ -360,6 +360,7 @@ jobs:
               return lastRes;
             }
 
+            let lastReview = null;
             function writeEvidence(status, lastPatches, lastProjectResults, failureOutput, executionLogs) {
               const crypto = require("crypto");
               const safePatches = (lastPatches || []).map((p) => ({ relativePath: p.relativePath, content: redact(p.content) }));
@@ -373,6 +374,7 @@ jobs:
                   patchSha256,
                   patches: safePatches,
                   projects: lastProjectResults,
+                  review: lastReview,
                   failureOutput: failureOutput ? redact(failureOutput) : undefined,
                   logs: redact(String(executionLogs || "").slice(0, 20000))
                 }, null, 2)
@@ -513,6 +515,27 @@ jobs:
               // control plane with a task-scoped token; the customer provider key never reaches the runner.
               const llmToken = String((acqData && acqData.llmToken) || "");
               const agentEnabled = Boolean(llmToken) && String(process.env.AGNAGO_AGENT || "1") !== "0";
+              // Read-only schema of databases the customer allowed agents to use; credentials stay on the control plane.
+              let dbContextFile = "";
+              if (llmToken) {
+                try {
+                  const dbRes = await fetch(`${cpUrl}/api/worker/db/context`, { headers: { authorization: `Bearer ${llmToken}` } });
+                  const dbData = await dbRes.json().catch(() => ({}));
+                  const conns = dbData && Array.isArray(dbData.connections) ? dbData.connections : [];
+                  if (conns.length) {
+                    const lines = ["# Customer database schema (read-only, provided by AgnaGo)", "", "Use these real table and column names for queries, migrations, fixtures and tests. Database credentials are not available here; never add connection strings or secrets.", ""];
+                    for (const c of conns) {
+                      lines.push(`## ${c.name} (${c.engine}, ${c.environment}, database ${c.database})`);
+                      if (!c.ok) { lines.push(`Schema unavailable: ${c.error || "unknown error"}`, ""); continue; }
+                      for (const t of (c.tables || []).slice(0, 150)) lines.push(`- ${t.schema}.${t.table}: ${(t.columns || []).map((col) => `${col.name} ${col.type}${col.nullable ? "" : " not null"}`).join(", ")}`);
+                      lines.push("");
+                    }
+                    dbContextFile = path.join(process.env.OUT_DIR, "agnago-database-schema.md");
+                    fs.writeFileSync(dbContextFile, lines.join("\n").slice(0, 60000), "utf8");
+                    progress(`database context: ${conns.length} connection(s), ${conns.reduce((n, c) => n + (c.tables || []).length, 0)} tables`);
+                  }
+                } catch (e) { progress(`database context unavailable: ${String((e && e.message) || e).slice(0, 200)}`); }
+              }
               let agentUnavailable = false;
               let agentBin = null;
               const agentPaths = new Set();
@@ -522,6 +545,44 @@ jobs:
               const agentE2eRe = /(^|\/)(cypress|e2e|playwright|integration-tests?)\/|\.cy\.[cm]?[jt]sx?$|\.e2e\.[cm]?[jt]sx?$/i;
               const quotaRe = /quota_exhausted|exceeded your current quota|insufficient_quota|credit balance is too low|billing (details|hard limit)/i;
               let aiQuotaExhausted = false;
+              // Existing protections in the components the task names, so the agent checks them before adding new ones.
+              const safeguardNotes = [];
+              try {
+                const reqText = String(process.env.TASK_DESCRIPTION || "");
+                const comps = [...new Set((reqText.match(/\b[A-Z][A-Za-z0-9]+\s+(widget|component|screen|page|form|modal|button)s?\b/g) || []).map((m) => m.split(/\s+/)[0]))].slice(0, 3);
+                const guardRe = /\b(isLoading|loading|disabled|isDisabled|debounce|throttle|inFlight|inProgress|isExecuting|isSubmitting|isPending)\b\s*[:=]/;
+                for (const comp of comps) {
+                  const compRe = new RegExp("(^|/)" + comp + "(Widget|Component)?/", "i");
+                  const files = trackedFiles.filter((f) => compRe.test(f) && /\.(tsx?|jsx?|vue|svelte|py|java|kt)$/.test(f) && !agentTestRe.test(f)).slice(0, 15);
+                  for (const f of files) {
+                    let lines = [];
+                    try { lines = fs.readFileSync(f, "utf8").split("\n"); } catch {}
+                    lines.forEach((l, i) => { if (guardRe.test(l) && safeguardNotes.length < 12) safeguardNotes.push(`${f}:${i + 1}: ${l.trim().slice(0, 140)}`); });
+                  }
+                }
+                if (safeguardNotes.length) progress(`existing safeguards found: ${safeguardNotes.slice(0, 4).join(" | ")}`);
+              } catch {}
+              // Resume from the files of an earlier run that stopped for a reason a code change cannot fix.
+              let resumeNote = "";
+              try {
+                const cp = acqData && acqData.checkpoint;
+                if (cp && Array.isArray(cp.patches) && cp.patches.length) {
+                  const restored = [];
+                  for (const p of cp.patches) {
+                    const rel = String((p && p.relativePath) || "");
+                    if (!rel || rel.startsWith("/") || rel.split("/").includes("..") || agentProtectedRe.test(rel)) continue;
+                    fs.mkdirSync(path.dirname(rel) || ".", { recursive: true });
+                    fs.writeFileSync(rel, String(p.content || ""), "utf8");
+                    agentPaths.add(rel);
+                    restored.push(rel);
+                  }
+                  if (restored.length) {
+                    requestedPaths.unshift(...restored.filter((f) => !requestedPaths.includes(f)));
+                    resumeNote = `A previous run (${cp.taskId}) stopped because of ${cp.category} after producing changes. They are restored in: ${restored.join(", ")}. Continue from them instead of starting over, and keep what is already correct.`;
+                    progress(`resuming from checkpoint of ${cp.taskId}: restored ${restored.length} file(s) (${cp.category})`);
+                  }
+                }
+              } catch (e) { progress(`checkpoint restore skipped: ${String((e && e.message) || e).slice(0, 200)}`); }
               const quotaMessage = () =>
                 "AI_PROVIDER_QUOTA_EXHAUSTED: your AI provider rejected requests because the API key quota or credits are used up, so AgnaGo stopped instead of retrying. Add billing/credits for the key or choose another model in AI Engine Settings, then click Retry.";
               // Lead with the failing tests themselves (jest/vitest, pytest, go, JUnit/Maven, rspec), not the PASS tail.
@@ -646,6 +707,10 @@ jobs:
                   "- Render or call the changed code and assert real outcomes (mock network/API calls where the project already does); never assert on source text.",
                   "- Copy the setup of the example tests (their imports, render helpers, providers, store and mocks). Do not construct framework classes or React components with `new`; their context/props wiring will be missing.",
                   "- Import only names the module really exports. To test an internal function, export it from the changed file (named export) or test it through an exported entry point. Spying on a module export does not intercept calls made inside that same module.",
+                  "- Read the real signature and call sites of every function you mock. Mock at the module boundary the example tests use (jest.mock / vi.mock / unittest.mock.patch) or by function (redux-saga-test-plan matchers.call.fn(fn) or a dynamic provider). Never mock with placeholder arguments such as ...Array(n) or undefined: an unmatched mock silently runs the real dependency.",
+                  "- Never call a mock or counter function while configuring mocks (for example .provide([[..., mockFn()]]) or mockReturnValue(fn())). Count calls on the jest.fn / vi.fn that the code under test really calls.",
+                  "- Every test must run the changed production code and assert on an observable result (return value, dispatched action, rendered output, or the calls the mocked dependency received). Cover success, failure and retry.",
+                  "- If the code under test needs app initialisation (registries, stores, providers), copy that setup from the example tests or mock the dependency that needs it. Never change application code to make a test setup work.",
                   "- Unit or integration tests the project test runner executes; not end-to-end browser specs.",
                   "- Create a new file with a SEARCH/REPLACE block whose SEARCH section is empty.",
                   "- Do not edit .github/workflows, .env files, lockfiles, package.json or version pins.",
@@ -667,6 +732,11 @@ jobs:
                   "- Never change tool or runtime version pins (package.json engines/packageManager, .nvmrc, global.json, go directive, Java release); environment problems are not yours to fix.",
                   "- Prefer unit or integration tests the project test runner executes (for example *.test.ts with jest/vitest, pytest, go test, JUnit); end-to-end browser specs alone are not enough.",
                   "- Do not create documentation-only changes, placeholder files or tool-specific files.",
+                  "- Before adding new protection, read the existing safeguards listed below and the callers of the function you change. If the existing behaviour already satisfies the requirement, do not change application code; add tests that prove it.",
+                  "- Keep the change inside the component the task names. Do not add process-wide (module-level) guards, caches or flags to shared code paths that serve other components. If shared code must change, key state per component instance and never by values that can be undefined.",
+                  "- Tests must mock dependencies by function or module (jest.mock / vi.mock / matchers.call.fn), never with placeholder arguments, and must never call a mock while configuring it.",
+                  safeguardNotes.length ? `\nEXISTING SAFEGUARDS IN THE REPOSITORY (inspect before changing):\n${safeguardNotes.join("\n")}` : "",
+                  resumeNote ? `\n${resumeNote}` : "",
                   priorFailure ? `\nThe previous attempt failed verification. Fix the cause shown here:\n${String(priorFailure).slice(0, 4000)}` : "",
                   priorFailure ? "If the failing test is one you wrote, compare it with the read-only example tests in the chat and copy how they build the store/state, providers and mocks instead of inventing your own setup." : ""
                 ].join("\n");
@@ -701,6 +771,7 @@ jobs:
                   for (const f of examples) args.push("--read", f);
                   if (examples.length) progress(`attempt ${attempt}: example tests for reference: ${examples.join(", ")}`);
                 }
+                if (dbContextFile) args.push("--read", dbContextFile);
                 const timeoutMs = Number(process.env.AGNAGO_AGENT_TIMEOUT_MS) || 25 * 60 * 1000;
                 progress(`${label}: coding agent working (timeout ${Math.round(timeoutMs / 60000)}m; starting files: ${files.join(", ") || "none, repo map only"})`);
                 args.unshift("--openai-api-base", `${cpUrl}/api/worker/llm/v1`, "--api-key", `openai=${llmToken}`);
@@ -723,6 +794,12 @@ jobs:
                     const s = d.toString();
                     tail = (tail + s).slice(-20000);
                     for (const line of s.split("\n")) if (line.trim()) console.log(`[agent] ${line.slice(0, 400)}`);
+                    // The control plane marks a permanently exhausted quota; waiting cannot fix it.
+                    if (/AI_PROVIDER_QUOTA_EXHAUSTED/.test(s) && !aiQuotaExhausted) {
+                      aiQuotaExhausted = true;
+                      progress(`${label}: AI provider quota exhausted; stopping the coding agent now`);
+                      try { child.kill("SIGTERM"); } catch {}
+                    }
                   };
                   child.stdout.on("data", onData);
                   child.stderr.on("data", onData);
@@ -804,6 +881,74 @@ jobs:
                   error: patches.length ? undefined : `agent exit ${result.code}: ${tailText.slice(-600)}`,
                   tail: tailAll.slice(-8000)
                 };
+              }
+              // Re-run pre-existing failing tests on the original code to tell regressions from baseline failures.
+              function baselineCheck(failing) {
+                const failed = [];
+                const byGroup = new Map();
+                for (const f of failing) {
+                  const rel = f.x.rootRel === "." ? f.file : `${f.x.rootRel}/${f.file}`;
+                  if (!trackedFiles.includes(rel) || agentPaths.has(rel)) continue;
+                  const list = byGroup.get(f.x) || [];
+                  if (!list.includes(f.file)) list.push(f.file);
+                  byGroup.set(f.x, list);
+                }
+                if (!byGroup.size) return failed;
+                const changed = [...agentPaths].filter((p) => fs.existsSync(p));
+                const backup = new Map();
+                for (const p of changed) backup.set(p, fs.readFileSync(p));
+                try {
+                  for (const p of changed) {
+                    if (trackedFiles.includes(p)) execSync(`git checkout HEAD -- "${p.replace(/"/g, "")}"`, { stdio: "pipe" });
+                    else fs.unlinkSync(p);
+                  }
+                  for (const [x, files] of byGroup) {
+                    const runner = /\bvitest\b/.test(x.cmd) ? "npx vitest run" : /\bjest\b/.test(x.cmd) ? "npx jest --ci" : /pytest/.test(x.cmd) ? "python -m pytest -q" : null;
+                    if (!runner) continue;
+                    const b = runSh(`${runner} ${files.slice(0, 10).map((f) => JSON.stringify(f)).join(" ")}`, x.g.dir, 900000);
+                    progress(`baseline check on the original code for ${files.join(", ")}: exit ${b.code}`);
+                    if (!b.ok) failed.push(...files);
+                  }
+                } catch (e) {
+                  progress(`baseline check failed: ${String((e && e.message) || e).slice(0, 200)}`);
+                } finally {
+                  for (const [p, buf] of backup) {
+                    try { fs.mkdirSync(path.dirname(p) || ".", { recursive: true }); fs.writeFileSync(p, buf); } catch {}
+                  }
+                }
+                return failed;
+              }
+              async function requestReview(extra) {
+                if (!llmToken) return null;
+                try {
+                  const codeRe2 = /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|rb|php|rs|swift|dart)$/i;
+                  const paths = [...agentPaths].filter((p) => codeRe2.test(p) && fs.existsSync(p));
+                  const tests = paths.filter((p) => agentTestRe.test(p)).slice(0, 10).map((p) => ({ path: p, content: fs.readFileSync(p, "utf8").slice(0, 150000) }));
+                  const changes = paths.filter((p) => !agentTestRe.test(p)).slice(0, 10).map((p) => {
+                    let original = null;
+                    try { original = execSync(`git show HEAD:"${p.replace(/"/g, "")}"`, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).slice(0, 150000); } catch {}
+                    return { path: p, original, updated: fs.readFileSync(p, "utf8").slice(0, 150000) };
+                  });
+                  const examples = [...new Set(changes.flatMap((c) => nearbyTests(c.path)))]
+                    .filter((f) => !tests.some((t) => t.path === f))
+                    .slice(0, 3)
+                    .map((f) => ({ path: f, content: fs.readFileSync(f, "utf8").slice(0, 20000) }));
+                  const res = await fetch(`${cpUrl}/api/worker/review`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", authorization: `Bearer ${llmToken}` },
+                    body: JSON.stringify({ attempt: usedAttempt, requirement: String(process.env.TASK_DESCRIPTION || "").slice(0, 8000), changes, tests, examples, existingSafeguards: safeguardNotes, ...extra })
+                  });
+                  const data = await res.json().catch(() => ({}));
+                  if (!res.ok || !data || !data.verdict) {
+                    progress(`review unavailable (HTTP ${res.status}); using test results only`);
+                    return null;
+                  }
+                  progress(`review of attempt ${usedAttempt}: ${data.verdict}${data.category ? " / " + data.category : ""}; findings: ${(data.findings || []).map((f) => f.code).join(", ") || "none"}`);
+                  return data;
+                } catch (e) {
+                  progress(`review unavailable: ${String((e && e.message) || e).slice(0, 200)}`);
+                  return null;
+                }
               }
               let executionLogs = "";
               for (let attempt = 1; attempt <= 3; attempt++) {
@@ -1213,6 +1358,7 @@ jobs:
                   if (started.length) runSh("sleep 8", workRoot, 30000);
 
                   const results = [];
+                  const runs = [];
                   let allOk = true;
                   let envBlocked = false;
                   for (const t of e2eTests) {
@@ -1318,6 +1464,7 @@ jobs:
                       continue;
                     }
                     const r = runSh(cmd, g.dir, undefined, dbEnv);
+                    runs.push({ rootRel, g, cmd, r });
                     executionLogs += `[native-test ${rootRel}] ${cmd}\nexit=${r.code}\n${r.out.slice(-1500)}\n`;
                     if (!r.ok) allOk = false;
                     if (r.code === 127) {
@@ -1337,6 +1484,30 @@ jobs:
                     results.push({ root: ".", ecosystem: "unknown", testCommand: "none", testExitCode: 2, status: "NOT_EXECUTED", note: "No project (package.json, pom.xml, go.mod, pyproject…) owns the changed files." });
                   }
                   lastProjectResults = results;
+                  // AgnaGo review: are the tests valid, is the change in scope, what kind of failure is this.
+                  let review = null;
+                  if (runs.length && !envBlocked) {
+                    const failing = [];
+                    for (const x of runs) {
+                      const text = String(x.r.full || x.r.out);
+                      for (const m of text.matchAll(/^\s*FAIL\s+(\S+\.[cm]?[jt]sx?)/gm)) failing.push({ x, file: m[1] });
+                      for (const m of text.matchAll(/^\s*(?:FAILED|ERROR)\s+([^\s:]+\.py)::/gm)) failing.push({ x, file: m[1] });
+                    }
+                    const baselineFailed = failing.length ? baselineCheck(failing) : [];
+                    review = await requestReview({
+                      testsExecuted: true,
+                      testsPassed: runs.every((x) => x.r.ok),
+                      testOutput: runs.map((x) => `[${x.rootRel}] ${x.cmd}\nexit=${x.r.code}\n${String(x.r.full || x.r.out).slice(-25000)}`).join("\n").slice(-60000),
+                      baselineFailedFiles: baselineFailed
+                    });
+                    if (review) {
+                      lastReview = { attempt: usedAttempt, verdict: review.verdict, verdictReason: review.verdictReason, category: review.category, categoryReason: review.categoryReason, findings: review.findings, baselineFailedFiles: baselineFailed };
+                      if (review.verdict !== "PASS" && allOk) {
+                        allOk = false;
+                        results.push({ root: ".", ecosystem: "review", testCommand: "AgnaGo review", testExitCode: 2, status: review.verdict === "TEST_NOT_VALID" ? "TEST_NOT_VALID" : `REVIEW_${review.verdict}`, note: review.guidance });
+                      }
+                    }
+                  }
                   if (allOk) {
                     buildExitCode = 0;
                     testExitCode = 0;
@@ -1350,6 +1521,14 @@ jobs:
                     .map((r) => `[${r.root}] ${r.status}: ${r.testCommand}\n${String(r.note || "").slice(0, 3500)}`)
                     .join("\n")
                     .slice(0, 4000);
+                  if (review) {
+                    failureOutput = `${review.guidance}\n\n${failureOutput}`.slice(0, 6000);
+                    if (!review.retryable) {
+                      status = ["PROVIDER_QUOTA_EXHAUSTED", "DEPENDENCY_OR_ENVIRONMENT_ERROR", "INFRASTRUCTURE_FAILURE"].includes(review.category) ? "BLOCKED" : "FAILED";
+                      progress(`stopping: ${review.category || review.verdict} is not something another attempt can fix`);
+                      break;
+                    }
+                  }
                   // A broken toolchain or dependency install is not something a code change should paper over.
                   if (envBlocked) {
                     status = "BLOCKED";
@@ -1752,6 +1931,25 @@ jobs:
                 status = "BLOCKED";
                 failureOutput = `${quotaMessage()}\n${failureOutput || ""}`.slice(0, 3000);
               }
+              // Keep completed work when the stop was not caused by the code, so the next run resumes from it.
+              if (status === "BLOCKED" && llmToken && agentPaths.size) {
+                const fo = String(failureOutput || "");
+                const cat = aiQuotaExhausted || /AI_PROVIDER_QUOTA_EXHAUSTED/.test(fo)
+                  ? "PROVIDER_QUOTA_EXHAUSTED"
+                  : (lastReview && lastReview.category) || (/BLOCKED_ENVIRONMENT/.test(fo) ? "DEPENDENCY_OR_ENVIRONMENT_ERROR" : "");
+                if (cat) {
+                  try {
+                    const cpPatches = [...agentPaths].filter((p) => fs.existsSync(p) && fs.statSync(p).size < 400000).map((p) => ({ relativePath: p, content: fs.readFileSync(p, "utf8") }));
+                    const cr = await fetch(`${cpUrl}/api/worker/checkpoint`, {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json", authorization: `Bearer ${llmToken}` },
+                      body: JSON.stringify({ attempt: usedAttempt, category: cat, reason: fo.slice(0, 400), patches: cpPatches })
+                    });
+                    const cd = await cr.json().catch(() => ({}));
+                    progress(cd && cd.saved ? `checkpoint saved: ${cd.files} file(s) will be restored by the next run` : `checkpoint not saved (${(cd && (cd.reason || cd.error)) || cr.status})`);
+                  } catch (e) { progress(`checkpoint not saved: ${String((e && e.message) || e).slice(0, 200)}`); }
+                }
+              }
               if (cancelled) status = "CANCELLED";
               if (status === "CANCELLED") {
                 const cancelRes = await fetchWithColdStartRetry(
@@ -1808,7 +2006,8 @@ jobs:
                       testCommand: lastProjectResults.map((p) => p.testCommand).filter(Boolean).join(" && ") || "none",
                       testExitCode,
                       testsPassed: testExitCode === 0 && status === "PASSED",
-                      projects: lastProjectResults
+                      projects: lastProjectResults,
+                      review: lastReview
                     }
                   })
                 },
