@@ -549,7 +549,7 @@ jobs:
               const safeguardNotes = [];
               try {
                 const reqText = String(process.env.TASK_DESCRIPTION || "");
-                const comps = [...new Set((reqText.match(/\b[A-Z][A-Za-z0-9]+\s+(widget|component|screen|page|form|modal|button)s?\b/g) || []).map((m) => m.split(/\s+/)[0]))].slice(0, 3);
+                const comps = [...new Set((reqText.match(/\b[A-Z][A-Za-z0-9]+\s+(widget|component|screen|page|form|modal|button)s?\b/g) || []).map((m) => m.split(/\s+/)[0]).filter((n) => !/^(The|A|An|This|That|These|Those|Each|Every|Any|All|No|When|If|While|Once|Multiple|Existing|New|Other|Same|Its|Their|Our|Your|Some|Only)$/.test(n)))].slice(0, 3);
                 const guardRe = /\b(isLoading|loading|disabled|isDisabled|debounce|throttle|inFlight|inProgress|isExecuting|isSubmitting|isPending)\b\s*[:=]/;
                 for (const comp of comps) {
                   const compRe = new RegExp("(^|/)" + comp + "(Widget|Component)?/", "i");
