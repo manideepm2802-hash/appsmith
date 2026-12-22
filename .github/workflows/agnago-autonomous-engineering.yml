@@ -667,7 +667,8 @@ jobs:
                   "- Never change tool or runtime version pins (package.json engines/packageManager, .nvmrc, global.json, go directive, Java release); environment problems are not yours to fix.",
                   "- Prefer unit or integration tests the project test runner executes (for example *.test.ts with jest/vitest, pytest, go test, JUnit); end-to-end browser specs alone are not enough.",
                   "- Do not create documentation-only changes, placeholder files or tool-specific files.",
-                  priorFailure ? `\nThe previous attempt failed verification. Fix the cause shown here:\n${String(priorFailure).slice(0, 4000)}` : ""
+                  priorFailure ? `\nThe previous attempt failed verification. Fix the cause shown here:\n${String(priorFailure).slice(0, 4000)}` : "",
+                  priorFailure ? "If the failing test is one you wrote, compare it with the read-only example tests in the chat and copy how they build the store/state, providers and mocks instead of inventing your own setup." : ""
                 ].join("\n");
                 const suffix = testsFor ? `${attempt}-tests` : `${attempt}`;
                 const msgFile = path.join(process.env.OUT_DIR, `agent-task-${suffix}.md`);
@@ -690,6 +691,16 @@ jobs:
                   "--message-file", msgFile,
                   ...files
                 ];
+                // On a retry, show existing project tests next to the changed code so a failing new test can copy real setup.
+                if (!testsFor && priorFailure) {
+                  const srcRe = /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|rb|php|rs|swift|dart)$/i;
+                  const touched = [...agentPaths];
+                  const examples = [...new Set(touched.filter((f) => srcRe.test(f) && !agentTestRe.test(f)).flatMap((s) => nearbyTests(s)))]
+                    .filter((f) => !touched.includes(f) && !files.includes(f))
+                    .slice(0, 2);
+                  for (const f of examples) args.push("--read", f);
+                  if (examples.length) progress(`attempt ${attempt}: example tests for reference: ${examples.join(", ")}`);
+                }
                 const timeoutMs = Number(process.env.AGNAGO_AGENT_TIMEOUT_MS) || 25 * 60 * 1000;
                 progress(`${label}: coding agent working (timeout ${Math.round(timeoutMs / 60000)}m; starting files: ${files.join(", ") || "none, repo map only"})`);
                 args.unshift("--openai-api-base", `${cpUrl}/api/worker/llm/v1`, "--api-key", `openai=${llmToken}`);
