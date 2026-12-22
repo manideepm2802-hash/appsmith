@@ -1,0 +1,30 @@
+name: AgnaGo verify (throwaway branch)
+
+on:
+  push:
+    branches: ["agnago-verify/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  jest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: app/client
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: app/client/.nvmrc
+      - name: Install dependencies
+        run: corepack enable && (yarn install --immutable || yarn install)
+      - name: Exact failing test file
+        run: npx jest --ci src/ce/sagas/ActionExecution/ActionExecutionSagas.test.ts
+      - name: Related suite (same command AgnaGo ran)
+        if: always()
+        run: npx jest --ci --findRelatedTests src/ce/sagas/ActionExecution/ActionExecutionSagas.ts src/ce/sagas/ActionExecution/ActionExecutionSagas.test.ts

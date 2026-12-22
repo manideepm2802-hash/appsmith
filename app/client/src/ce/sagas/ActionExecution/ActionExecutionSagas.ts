@@ -143,6 +143,9 @@ export function* executeActionTriggers(
   return response;
 }
 
+// Track in-progress executions to prevent duplicates
+const inProgressExecutions = new Set<string>();
+
 export function* executeAppAction(payload: ExecuteTriggerPayload): Generator {
   const {
     callbackData,
@@ -152,6 +155,13 @@ export function* executeAppAction(payload: ExecuteTriggerPayload): Generator {
     source,
     triggerPropertyName,
   } = payload;
+
+  const executionId = `${source?.id}-${triggerPropertyName}`;
+
+  if (executionId && inProgressExecutions.has(executionId)) {
+    log.debug("Action execution already in progress, skipping:", executionId);
+    return;
+  }
 
   log.debug({ dynamicString, callbackData, globalContext });
 
@@ -163,19 +173,25 @@ export function* executeAppAction(payload: ExecuteTriggerPayload): Generator {
     return;
   }
 
-  return yield call(
-    evaluateAndExecuteDynamicTrigger,
-    dynamicString,
-    type,
-    {
-      source,
-      triggerPropertyName,
-      triggerKind: TriggerKind.EVENT_EXECUTION,
-      onPageLoad: false,
-    },
-    callbackData,
-    globalContext,
-  );
+  if (executionId) inProgressExecutions.add(executionId);
+
+  try {
+    return yield call(
+      evaluateAndExecuteDynamicTrigger,
+      dynamicString,
+      type,
+      {
+        source,
+        triggerPropertyName,
+        triggerKind: TriggerKind.EVENT_EXECUTION,
+        onPageLoad: false,
+      },
+      callbackData,
+      globalContext,
+    );
+  } finally {
+    if (executionId) inProgressExecutions.delete(executionId);
+  }
 }
 
 function* initiateActionTriggerExecution(
