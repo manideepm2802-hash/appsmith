@@ -727,6 +727,7 @@ jobs:
                   "- Create a new file with a SEARCH/REPLACE block whose SEARCH section is empty.",
                   "- Do not edit .github/workflows, .env files, lockfiles, package.json or version pins.",
                   "- A mock only counts if the code under test really calls it: before passing a jest.fn as a prop or argument, find in the component source the exact function it calls (for example a base-class method such as super.executeAction) and mock that one instead.",
+                  "- jest.spyOn(Child.prototype, m) does not intercept super.m(...) calls: those resolve on the parent class, so spy on Parent.prototype.m (restore it afterwards) or mock the module that provides it.",
                   "- Never delete, skip (.skip, xit, todo), focus (.only) or weaken existing tests or assertions, and never change test configuration to ignore tests.",
                   priorFailure ? `\nThe previous verification output was (every MUST ADDRESS item must be fixed):\n${String(priorFailure).slice(0, 5000)}` : ""
                 ].join("\n") : [
@@ -750,7 +751,7 @@ jobs:
                   "- Keep the change inside the component the task names. Do not add process-wide (module-level) guards, caches or flags to shared code paths that serve other components. If shared code must change, key state per component instance and never by values that can be undefined.",
                   "- Tests must mock dependencies by function or module (jest.mock / vi.mock / matchers.call.fn), never with placeholder arguments, and must never call a mock while configuring it.",
                   "- Never delete, skip (.skip, xit, todo), focus (.only) or weaken existing tests or assertions, and never change test configuration to ignore tests.",
-                  "- A mock only counts if the code under test really calls it: find in the source the exact function the code calls (for example a base-class method such as super.executeAction) and mock that one.",
+                  "- A mock only counts if the code under test really calls it: find in the source the exact function the code calls (for example a base-class method such as super.executeAction) and mock that one. jest.spyOn(Child.prototype, m) does not intercept super.m(...); spy on the parent class prototype instead.",
                   scopeComponents.length ? `\nSCOPE CONTRACT (enforced before tests run):\n- Requested component(s): ${scopeComponents.join(", ")}.\n- Behaviour changes belong in: ${scopeDirs.join(", ") || scopeComponents.map((c) => c + "Widget/ or " + c + "/").join(", ")}.\n- Changes to shared code (sagas, services, utilities, base classes) that add early returns, skips or module-level state are rejected without running tests, because they change behaviour for every other component.` : "",
                   safeguardNotes.length ? `\nEXISTING SAFEGUARDS IN THE REPOSITORY (inspect before changing):\n${safeguardNotes.join("\n")}\nIf you add another guard, one of your new tests must fail on the original code (AgnaGo re-runs your new tests against the original code to check). If the existing safeguards already prevent the problem, change no application code and add tests that prove it.` : "",
                   resumeNote ? `\n${resumeNote}` : "",
@@ -1407,7 +1408,7 @@ jobs:
                       timeout: timeoutMs || Number(process.env.AGNAGO_CMD_TIMEOUT_MS) || 600000,
                       env: { ...process.env, CI: "true", ...(extraEnv || {}) }
                     });
-                    const out = String(r.stdout || "") + "\n" + String(r.stderr || "");
+                    const out = (String(r.stdout || "") + "\n" + String(r.stderr || "")).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
                     const timedOut = r.error && /ETIMEDOUT/.test(String(r.error.code || r.error.message));
                     return { ok: r.status === 0, code: timedOut ? 124 : (typeof r.status === "number" ? r.status : 1), out: (timedOut ? "TIMED OUT\n" : "") + out.slice(-3000), full: out.slice(-400000) };
                   };
