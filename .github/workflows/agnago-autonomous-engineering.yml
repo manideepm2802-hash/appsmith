@@ -427,6 +427,8 @@ jobs:
               let lastPatches = [];
               const sourceFiles = [];
               const rankedPaths = [];
+              const requestedPaths = [];
+              let trackedFiles = [];
               collectSourceFiles(process.cwd(), sourceFiles, 0);
               // Prefer files matching requirement keywords (CSV/export/etc.) in huge monorepos.
               try {
@@ -443,25 +445,45 @@ jobs:
                 // Rank every tracked file by how strongly its path matches the requirement wording
                 // (words repeated in the requirement weigh more; filename hits beat folder hits).
                 const stop = new Set(["when","then","that","this","with","from","should","must","have","will","into","only","also","been","they","their","there","which","while","after","before","until","once","each","other","existing","remain","retain","work","works","make","sure","able","allow","does","still","more","same","than","what","where","without","multiple","times","another","previous","completes","complete","successfully","additional","unaffected","become","available","given","able","need","needs","like","some","these","those","about","above","below","over","under","again","very","just","being","because","could","would"]);
+                for (const w of ["story","type","description","acceptance","criteria","expected","behavior","behaviour","repository","feature","reliability","issue","task","steps","reproduce","actual","notes","scenario","priority","user","users","should","fix","bug"]) stop.add(w);
+                for (const w of String(process.env.GITHUB_REPOSITORY || "").toLowerCase().split(/[^a-z0-9]+/)) if (w.length > 3) stop.add(w);
                 const freq = new Map();
+                const words = [];
                 for (const w of reqText.toLowerCase().match(/[a-z][a-z0-9]{3,}/g) || []) {
-                  if (stop.has(w)) continue;
+                  if (stop.has(w)) { words.push(null); continue; }
+                  words.push(w);
                   freq.set(w, (freq.get(w) || 0) + 1);
+                }
+                // Adjacent words joined ("button widget" -> "buttonwidget") match component folders and class names.
+                const compounds = new Map();
+                for (let i = 0; i + 1 < words.length; i++) {
+                  if (words[i] && words[i + 1]) {
+                    const c = words[i] + words[i + 1];
+                    compounds.set(c, (compounds.get(c) || 0) + 1);
+                  }
                 }
                 let tracked = [];
                 try {
                   tracked = execSync("git ls-files", { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 }).split("\n").filter(Boolean);
                 } catch {}
+                trackedFiles = tracked;
                 const srcRe = /\.(js|jsx|ts|tsx|mjs|cjs|vue|svelte|java|kt|py|go|rs|cs|php|rb|scala|swift|dart)$/i;
                 const scored = [];
                 for (const rel of tracked) {
                   if (!srcRe.test(rel) || /(^|\/)(node_modules|dist|build|vendor|\.agnago)\//.test(rel) || /\.min\.js$/i.test(rel)) continue;
                   const low = rel.toLowerCase();
-                  const base = low.split("/").pop();
+                  const segs = low.split("/");
+                  const base = segs[segs.length - 1];
+                  const dirs = segs.slice(0, -1);
+                  const flat = low.replace(/[^a-z0-9\/]/g, "");
                   let score = 0;
                   for (const [kw, n] of freq) {
                     if (base.includes(kw)) score += 3 * n;
+                    else if (dirs.some((d) => d.includes(kw))) score += 2 * n;
                     else if (low.includes(kw)) score += n;
+                  }
+                  for (const [c, n] of compounds) {
+                    if (flat.includes(c)) score += 8 * n;
                   }
                   if (score <= 0) continue;
                   if (/\.(test|spec)\.|__tests__|\/tests?\//.test(low)) score *= 0.8;
@@ -478,7 +500,7 @@ jobs:
                 }
                 for (const { rel } of scored) {
                   if (rankedPaths.length >= 6) break;
-                  if (!/\.(test|spec)\.|__tests__|\/tests?\//i.test(rel)) rankedPaths.push(rel);
+                  if (!/\.(test|spec)\.|_spec\.|__tests__|\/tests?\/|(^|\/)(cypress|e2e|playwright|integration-tests?)\//i.test(rel)) rankedPaths.push(rel);
                 }
                 if (hits.length) {
                   const others = sourceFiles.filter((f) => !hits.some((h) => h.path === f.path)).slice(0, 8);
@@ -502,6 +524,18 @@ jobs:
               let aiQuotaExhausted = false;
               const quotaMessage = () =>
                 "AI_PROVIDER_QUOTA_EXHAUSTED: your AI provider rejected requests because the API key quota or credits are used up, so AgnaGo stopped instead of retrying. Add billing/credits for the key or choose another model in AI Engine Settings, then click Retry.";
+              // Lead with the failing tests themselves (jest/vitest, pytest, go, JUnit/Maven, rspec), not the PASS tail.
+              function failureDigest(out) {
+                const text = String(out || "").replace(/\u001b\[[0-9;]*m/g, "");
+                const blocks = [];
+                const jest = text.split(/\n(?=\s*\u25cf )/).slice(1).map((b) => b.split(/\n\s*\n(?=PASS |FAIL |Test Suites:)/)[0]);
+                for (const b of jest) blocks.push(b.trim().slice(0, 1200));
+                for (const m of text.matchAll(/^(?:FAILED .+|E\s{2,}.+|--- FAIL: .+|\[ERROR\] .+FAIL.+|Failures?:.+|.+ FAILED$)$/gm)) blocks.push(m[0].slice(0, 300));
+                const summary = (text.match(/^(Test Suites:.*|Tests:.*|=+ .*(failed|error).* =+|FAIL\s.*)$/gm) || []).slice(0, 6).join("\n");
+                const head = [...new Set(blocks)].slice(0, 6).join("\n\n");
+                const digest = head ? `${head}\n\n${summary}` : `${summary}\n${text.slice(-1500)}`;
+                return digest.slice(0, 3500);
+              }
               function nearbyTests(srcRel) {
                 const found = [];
                 const dir = path.dirname(srcRel);
@@ -513,6 +547,18 @@ jobs:
                     }
                   } catch {}
                   if (found.length >= 2) break;
+                }
+                if (found.length < 2 && trackedFiles.length) {
+                  // Same kind of file in a sibling folder (e.g. widgets/ModalWidget/widget/index.test.tsx for
+                  // widgets/ButtonWidget/widget/index.tsx) shows the real test setup of the project.
+                  const stem = path.basename(srcRel).replace(/\.[^.]+$/, "");
+                  const gp = path.dirname(path.dirname(srcRel)).split(path.sep).join("/");
+                  const pool = trackedFiles.filter((f) => f.startsWith(gp + "/") && agentTestRe.test(f) && !agentE2eRe.test(f) && !found.includes(f));
+                  const sameStem = pool.filter((f) => path.basename(f).startsWith(stem + "."));
+                  for (const f of [...sameStem.sort((a, b) => a.length - b.length), ...pool.sort((a, b) => a.length - b.length)]) {
+                    if (found.length >= 2) break;
+                    try { if (!found.includes(f) && fs.statSync(f).size < 60000) found.push(f); } catch {}
+                  }
                 }
                 return found.slice(0, 2);
               }
@@ -559,6 +605,25 @@ jobs:
                 }
                 return map;
               }
+              // Map paths the agent mentions (often slightly wrong guesses) onto real tracked source files.
+              function resolveRequestedFiles(text) {
+                const out = [];
+                const srcRe = /\.(js|jsx|ts|tsx|mjs|cjs|vue|svelte|java|kt|py|go|rs|cs|php|rb|scala|swift|dart)$/i;
+                const skipRe = /(^|\/)(node_modules|dist|build|cypress|e2e|__tests__)\/|\.(test|spec)\.|_spec\./i;
+                const mentioned = [...new Set(String(text).match(/[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-]+)+/g) || [])].slice(0, 20);
+                for (const m of mentioned) {
+                  const rel = m.replace(/^\.?\//, "");
+                  if (trackedFiles.includes(rel) && srcRe.test(rel)) { out.push(rel); continue; }
+                  // Use the most specific folder name in the guess (e.g. ButtonWidget) to find the real files.
+                  const parts = rel.split("/").filter((s) => s && !/\./.test(s) && s.length > 3 && !/^(src|app|client|server|main|lib|components?|pages?)$/i.test(s));
+                  const key = parts[parts.length - 1];
+                  if (!key) continue;
+                  const hits = trackedFiles.filter((f) => srcRe.test(f) && !skipRe.test(f) && f.split("/").slice(0, -1).includes(key));
+                  hits.sort((a, b) => a.length - b.length);
+                  out.push(...hits.slice(0, 4));
+                }
+                return [...new Set(out)].filter((f) => fs.existsSync(f)).slice(0, 6);
+              }
               async function runCodingAgent(attempt, priorFailure, testsFor) {
                 const bin = ensureCodingAgent();
                 if (!bin) return { ok: false, unavailable: true, error: "coding agent could not be installed", patches: [] };
@@ -577,6 +642,7 @@ jobs:
                   "- Use the test framework, file naming and location of the example test files in the chat (create a new test file next to them, or next to the changed file).",
                   "- One test case per expected behaviour and acceptance criterion, including failure, retry and edge cases.",
                   "- Render or call the changed code and assert real outcomes (mock network/API calls where the project already does); never assert on source text.",
+                  "- Copy the setup of the example tests (their imports, render helpers, providers, store and mocks). Do not construct framework classes or React components with `new`; their context/props wiring will be missing.",
                   "- Unit or integration tests the project test runner executes; not end-to-end browser specs.",
                   "- Create a new file with a SEARCH/REPLACE block whose SEARCH section is empty.",
                   "- Do not edit .github/workflows, .env files, lockfiles, package.json or version pins.",
@@ -605,7 +671,7 @@ jobs:
                 fs.writeFileSync(msgFile, msg, "utf8");
                 const files = (testsFor
                   ? [...new Set([...testsFor.sources, ...testsFor.examples])]
-                  : [...new Set([...agentPaths, ...rankedPaths])]
+                  : [...new Set([...requestedPaths, ...agentPaths, ...rankedPaths])]
                 ).filter((f) => fs.existsSync(f)).slice(0, 8);
                 const args = [
                   "--model", process.env.AGNAGO_AGENT_MODEL_NAME || "openai/agnago-byok",
@@ -721,7 +787,8 @@ jobs:
                   ok: patches.length > 0,
                   patches,
                   explanation: `Coding agent edited ${patches.length} file(s) in ${secs}s.`,
-                  error: patches.length ? undefined : `agent exit ${result.code}: ${tailText.slice(-600)}`
+                  error: patches.length ? undefined : `agent exit ${result.code}: ${tailText.slice(-600)}`,
+                  tail: tailAll.slice(-8000)
                 };
               }
               let executionLogs = "";
@@ -753,6 +820,15 @@ jobs:
                     failureOutput = quotaMessage();
                     break;
                   }
+                  if (!agentResult.ok && !agentResult.unavailable && !aiQuotaExhausted && !cancelled) {
+                    const asked = resolveRequestedFiles(String(agentResult.error || "") + "\n" + String(agentResult.tail || ""));
+                    const fresh = asked.filter((f) => !requestedPaths.includes(f));
+                    if (fresh.length) {
+                      requestedPaths.unshift(...fresh);
+                      progress(`attempt ${attempt}: coding agent asked for files; adding ${fresh.join(", ")} and retrying`);
+                      agentResult = await runCodingAgent(attempt, failureOutput);
+                    }
+                  }
                   if (agentResult.ok && agentResult.patches.length) {
                     impl = agentResult;
                     implRes = { ok: true, status: 200 };
@@ -766,7 +842,21 @@ jobs:
                   break;
                 }
                 if (!impl) {
-                progress(`attempt ${attempt}: requesting AI patch (${sourceFiles.length} context files)`);
+                const preferred = [...new Set([...requestedPaths, ...rankedPaths, ...agentPaths])];
+                const ordered = [
+                  ...preferred.map((p) => sourceFiles.find((f) => f.path === p) || (fs.existsSync(p) ? { path: p, content: fs.readFileSync(p, "utf8") } : null)).filter(Boolean),
+                  ...sourceFiles.filter((f) => !preferred.includes(f.path)),
+                ];
+                const implFiles = [];
+                let implChars = 0;
+                for (const f of ordered) {
+                  if (implFiles.length >= 12) break;
+                  const len = String(f.content || "").length;
+                  if (implChars + len > 120000) continue;
+                  implFiles.push(f);
+                  implChars += len;
+                }
+                progress(`attempt ${attempt}: requesting AI patch (${implFiles.length} context files, ${Math.round(implChars / 1000)}k chars)`);
                 const implStartedAt = Date.now();
                 implRes = await fetchWithColdStartRetry(
                   `${cpUrl}/api/worker/implement`,
@@ -780,7 +870,7 @@ jobs:
                       idempotencyKey: `implement:${process.env.TASK_ID}:${process.env.RUN_ID}:${attempt}`,
                       oidcToken: "pending-refresh",
                       oidcOptions: { expectedAudience: cpUrl },
-                      files: sourceFiles,
+                      files: implFiles,
                       failureOutput
                     })
                   },
@@ -1059,7 +1149,7 @@ jobs:
                     });
                     const out = String(r.stdout || "") + "\n" + String(r.stderr || "");
                     const timedOut = r.error && /ETIMEDOUT/.test(String(r.error.code || r.error.message));
-                    return { ok: r.status === 0, code: timedOut ? 124 : (typeof r.status === "number" ? r.status : 1), out: (timedOut ? "TIMED OUT\n" : "") + out.slice(-3000) };
+                    return { ok: r.status === 0, code: timedOut ? 124 : (typeof r.status === "number" ? r.status : 1), out: (timedOut ? "TIMED OUT\n" : "") + out.slice(-3000), full: out.slice(-400000) };
                   };
                   const markers = ["package.json", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "setup.py", "requirements.txt", "pytest.ini", "Cargo.toml", "Gemfile", "composer.json", "mix.exs", "pubspec.yaml", "Package.swift", "build.sbt", "CMakeLists.txt"];
                   const ownerOf = (rel) => {
@@ -1221,7 +1311,7 @@ jobs:
                       results.push({ root: rootRel, ecosystem: g.marker, testCommand: cmd, testExitCode: 127, status: "BLOCKED", note: `The test toolchain for ${g.marker} is not available on this runner (command not found), so tests could not run.\n${r.out.slice(-600)}` });
                       continue;
                     }
-                    results.push({ root: rootRel, ecosystem: g.marker, buildSkipped: true, buildStatus: "NOT_APPLICABLE", testCommand: cmd, testExitCode: r.code, status: r.ok ? "PASSED" : "FAILED", testDatabases: started, newTests: g.tests, note: r.out.slice(-800) });
+                    results.push({ root: rootRel, ecosystem: g.marker, buildSkipped: true, buildStatus: "NOT_APPLICABLE", testCommand: cmd, testExitCode: r.code, status: r.ok ? "PASSED" : "FAILED", testDatabases: started, newTests: g.tests, note: r.ok ? r.out.slice(-800) : failureDigest(r.full || r.out) });
                     // Existing tests passing only proves nothing broke; the new behaviour needs its own executed test.
                     if (r.ok && g.sources.length && !g.tests.length) {
                       allOk = false;
@@ -1243,9 +1333,9 @@ jobs:
                   failureOutput = results
                     .filter((r) => r.status !== "PASSED" && r.status !== "NOT_EXECUTED")
                     .concat(results.filter((r) => r.status === "NOT_EXECUTED"))
-                    .map((r) => `[${r.root}] ${r.status}: ${r.testCommand}\n${String(r.note || "").slice(-700)}`)
+                    .map((r) => `[${r.root}] ${r.status}: ${r.testCommand}\n${String(r.note || "").slice(0, 3500)}`)
                     .join("\n")
-                    .slice(0, 3000);
+                    .slice(0, 4000);
                   // A broken toolchain or dependency install is not something a code change should paper over.
                   if (envBlocked) {
                     status = "BLOCKED";
