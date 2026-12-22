@@ -553,11 +553,16 @@ jobs:
                 const guardRe = /\b(isLoading|loading|disabled|isDisabled|debounce|throttle|inFlight|inProgress|isExecuting|isSubmitting|isPending)\b\s*[:=]/;
                 for (const comp of comps) {
                   const compRe = new RegExp("(^|/)" + comp + "(Widget|Component)?/", "i");
-                  const files = trackedFiles.filter((f) => compRe.test(f) && /\.(tsx?|jsx?|vue|svelte|py|java|kt)$/.test(f) && !agentTestRe.test(f)).slice(0, 15);
+                  const widgetRe = new RegExp("(^|/)" + comp + "(Widget|Component)/", "i");
+                  const files = trackedFiles
+                    .filter((f) => compRe.test(f) && /\.(tsx?|jsx?|vue|svelte|py|java|kt)$/.test(f) && !agentTestRe.test(f) && !/\.(stories|story|styles?|styled)\.[jt]sx?$/i.test(f))
+                    .sort((a, b) => (widgetRe.test(b) ? 1 : 0) - (widgetRe.test(a) ? 1 : 0))
+                    .slice(0, 15);
                   for (const f of files) {
                     let lines = [];
                     try { lines = fs.readFileSync(f, "utf8").split("\n"); } catch {}
-                    lines.forEach((l, i) => { if (guardRe.test(l) && safeguardNotes.length < 12) safeguardNotes.push(`${f}:${i + 1}: ${l.trim().slice(0, 140)}`); });
+                    let perFile = 0;
+                    lines.forEach((l, i) => { if (guardRe.test(l) && perFile < 4 && safeguardNotes.length < 12) { perFile += 1; safeguardNotes.push(`${f}:${i + 1}: ${l.trim().slice(0, 140)}`); } });
                   }
                 }
                 if (safeguardNotes.length) progress(`existing safeguards found: ${safeguardNotes.slice(0, 4).join(" | ")}`);
