@@ -728,6 +728,7 @@ jobs:
                   "- Do not edit .github/workflows, .env files, lockfiles, package.json or version pins.",
                   "- A mock only counts if the code under test really calls it: before passing a jest.fn as a prop or argument, find in the component source the exact function it calls (for example a base-class method such as super.executeAction) and mock that one instead.",
                   "- jest.spyOn(Child.prototype, m) does not intercept super.m(...) calls: those resolve on the parent class, so spy on Parent.prototype.m (restore it afterwards) or mock the module that provides it.",
+                  "- DOM matchers such as toBeDisabled or toBeInTheDocument come from @testing-library/jest-dom: import it at the top of the test exactly as the example tests do.",
                   "- Never delete, skip (.skip, xit, todo), focus (.only) or weaken existing tests or assertions, and never change test configuration to ignore tests.",
                   priorFailure ? `\nThe previous verification output was (every MUST ADDRESS item must be fixed):\n${String(priorFailure).slice(0, 5000)}` : ""
                 ].join("\n") : [
