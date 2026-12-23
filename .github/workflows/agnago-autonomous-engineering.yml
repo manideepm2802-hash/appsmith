@@ -1602,7 +1602,11 @@ jobs:
                     review = await requestReview({
                       testsExecuted: true,
                       testsPassed: allRunsPassed,
-                      testOutput: runs.map((x) => `[${x.rootRel}] ${x.cmd}\nexit=${x.r.code}\n${String(x.r.full || x.r.out).slice(-25000)}`).join("\n").slice(-60000),
+                      // The failure digest goes first: with many related suites the raw tail can lose the FAIL lines.
+                      testOutput: runs.map((x) => {
+                        const full = String(x.r.full || x.r.out);
+                        return `[${x.rootRel}] ${x.cmd}\nexit=${x.r.code}\n${x.r.ok ? "" : failureDigest(full) + "\n--- output tail ---\n"}${full.slice(-20000)}`;
+                      }).join("\n").slice(0, 60000),
                       baselineFailedFiles: baselineFailed,
                       safeguardEvidence
                     });
