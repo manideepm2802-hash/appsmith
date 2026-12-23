@@ -361,6 +361,7 @@ jobs:
             }
 
             let lastReview = null;
+            let evidenceOutcome = null;
             function writeEvidence(status, lastPatches, lastProjectResults, failureOutput, executionLogs) {
               const crypto = require("crypto");
               const safePatches = (lastPatches || []).map((p) => ({ relativePath: p.relativePath, content: redact(p.content) }));
@@ -371,6 +372,7 @@ jobs:
                 JSON.stringify({
                   taskId: process.env.TASK_ID,
                   status,
+                  outcome: evidenceOutcome || undefined,
                   patchSha256,
                   patches: safePatches,
                   projects: lastProjectResults,
@@ -902,28 +904,41 @@ jobs:
                   tail: tailAll.slice(-8000)
                 };
               }
-              // Re-run pre-existing failing tests on the original code to tell regressions from baseline failures.
+              const appCodeRe = /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|rb|php|rs|swift|dart)$/i;
+              // Puts the changed application files back to the original code; the tests written by the agent stay.
+              function revertAppChanges() {
+                const backup = new Map();
+                for (const p of [...agentPaths].filter((q) => appCodeRe.test(q) && !agentTestRe.test(q) && fs.existsSync(q))) {
+                  backup.set(p, fs.readFileSync(p));
+                  if (trackedFiles.includes(p)) execSync(`git checkout HEAD -- "${p.replace(/"/g, "")}"`, { stdio: "pipe" });
+                  else fs.unlinkSync(p);
+                }
+                return backup;
+              }
+              function restoreAppChanges(backup) {
+                for (const [p, buf] of backup) {
+                  try { fs.mkdirSync(path.dirname(p) || ".", { recursive: true }); fs.writeFileSync(p, buf); } catch {}
+                }
+              }
+              function testsOnlyCommand(x) {
+                const runner = /\bvitest\b/.test(x.cmd) ? "npx vitest run" : /\bjest\b/.test(x.cmd) ? "npx jest --ci" : /pytest/.test(x.cmd) ? "python -m pytest -q" : null;
+                return runner ? `${runner} ${x.g.tests.slice(0, 10).map((f) => JSON.stringify(f)).join(" ")}` : null;
+              }
               // Re-run the new tests against the original application code: a failure there proves the
               // existing protection is insufficient; a pass means the change adds nothing the tests can see.
               function reproduceOnBaseline(runs, runSh) {
-                const codeRe3 = /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|rb|php|rs|swift|dart)$/i;
-                const appChanged = [...agentPaths].filter((p) => codeRe3.test(p) && !agentTestRe.test(p) && fs.existsSync(p));
                 const groupsWithTests = runs.filter((x) => x.g.tests.length);
-                if (!appChanged.length || !groupsWithTests.length) return null;
-                const backup = new Map();
-                for (const p of appChanged) backup.set(p, fs.readFileSync(p));
+                if (!groupsWithTests.length || ![...agentPaths].some((q) => appCodeRe.test(q) && !agentTestRe.test(q) && fs.existsSync(q))) return null;
+                let backup = new Map();
                 let ran = false;
                 let reproduced = false;
                 let inconclusive = false;
                 try {
-                  for (const p of appChanged) {
-                    if (trackedFiles.includes(p)) execSync(`git checkout HEAD -- "${p.replace(/"/g, "")}"`, { stdio: "pipe" });
-                    else fs.unlinkSync(p);
-                  }
+                  backup = revertAppChanges();
                   for (const x of groupsWithTests) {
-                    const runner = /\bvitest\b/.test(x.cmd) ? "npx vitest run" : /\bjest\b/.test(x.cmd) ? "npx jest --ci" : /pytest/.test(x.cmd) ? "python -m pytest -q" : null;
-                    if (!runner) continue;
-                    const b = runSh(`${runner} ${x.g.tests.slice(0, 10).map((f) => JSON.stringify(f)).join(" ")}`, x.g.dir, 900000);
+                    const cmd = testsOnlyCommand(x);
+                    if (!cmd) continue;
+                    const b = runSh(cmd, x.g.dir, 900000);
                     ran = true;
                     const text = String(b.full || b.out);
                     progress(`new tests on the original code: exit ${b.code}`);
@@ -935,13 +950,12 @@ jobs:
                   inconclusive = true;
                   progress(`baseline reproduction failed: ${String((e && e.message) || e).slice(0, 200)}`);
                 } finally {
-                  for (const [p, buf] of backup) {
-                    try { fs.mkdirSync(path.dirname(p) || ".", { recursive: true }); fs.writeFileSync(p, buf); } catch {}
-                  }
+                  restoreAppChanges(backup);
                 }
                 if (!ran) return null;
                 return reproduced ? "reproduced" : inconclusive ? "inconclusive" : "not_reproduced";
               }
+              // Re-run pre-existing failing tests on the original code to tell regressions from baseline failures.
               function baselineCheck(failing, runSh) {
                 const failed = [];
                 const byGroup = new Map();
@@ -988,7 +1002,7 @@ jobs:
                   const tests = paths.filter((p) => agentTestRe.test(p)).slice(0, 10).map((p) => ({ path: p, original: headText(p), content: fs.readFileSync(p, "utf8").slice(0, 150000) }));
                   const changes = paths.filter((p) => !agentTestRe.test(p)).slice(0, 10).map((p) => {
                     return { path: p, original: headText(p), updated: fs.readFileSync(p, "utf8").slice(0, 150000) };
-                  });
+                  }).filter((c) => c.original !== c.updated);
                   let deletedFiles = [];
                   try { deletedFiles = execSync("git diff --name-only --diff-filter=D HEAD", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 50); } catch {}
                   // Real modules the tests mock, provide or render, so the control plane can compare mocks with real signatures.
@@ -1617,6 +1631,50 @@ jobs:
                         allOk = false;
                         results.push({ root: ".", ecosystem: "review", testCommand: "AgnaGo review", testExitCode: 2, status: review.verdict === "TEST_NOT_VALID" ? "TEST_NOT_VALID" : `REVIEW_${review.verdict}`, note: review.guidance });
                       }
+                    }
+                    // The new tests pass on the original code and the only objection is that the application
+                    // change is redundant: verify the tests alone on the unchanged code. Never a PASS.
+                    const metaCodes = ["UNRESOLVED_PRIOR_FINDING", "REPEATED_PATCH", "REPEATED_FAILURE"];
+                    const blockingCodes = review ? (review.findings || []).filter((f) => f.severity === "blocking" && !metaCodes.includes(f.code)).map((f) => f.code) : [];
+                    if (review && review.verdict === "PARTIAL" && allRunsPassed && safeguardEvidence === "not_reproduced" && blockingCodes.length > 0 && blockingCodes.every((c) => c === "EXISTING_SAFEGUARD_SUFFICIENT")) {
+                      progress(`attempt ${usedAttempt}: the new tests also pass on the original code; verifying them without the redundant application change`);
+                      let backup = new Map();
+                      let fallback = null;
+                      const reruns = [];
+                      try {
+                        backup = revertAppChanges();
+                        for (const x of runs.filter((y) => y.g.tests.length)) {
+                          const cmd = testsOnlyCommand(x);
+                          if (!cmd) continue;
+                          reruns.push({ x, cmd, b: runSh(cmd, x.g.dir, 900000) });
+                        }
+                        const testsOnlyPassed = reruns.length > 0 && reruns.every((y) => y.b.ok);
+                        progress(`tests only, on the unchanged application code: ${testsOnlyPassed ? "passed" : "failed"}`);
+                        fallback = await requestReview({
+                          testsExecuted: reruns.length > 0,
+                          testsPassed: testsOnlyPassed,
+                          testOutput: reruns.map((y) => `[${y.x.rootRel}] ${y.cmd}\nexit=${y.b.code}\n${y.b.ok ? "" : failureDigest(String(y.b.full || y.b.out)) + "\n"}${String(y.b.full || y.b.out).slice(-15000)}`).join("\n").slice(0, 60000),
+                          safeguardEvidence: "not_reproduced",
+                          testsOnlyFallback: true
+                        });
+                      } catch (e) {
+                        progress(`tests-only verification failed: ${String((e && e.message) || e).slice(0, 200)}`);
+                      }
+                      if (fallback && fallback.verdict === "VERIFIED_EXISTING_BEHAVIOUR") {
+                        lastReview = { attempt: usedAttempt, stage: "post-test", testsOnly: true, verdict: fallback.verdict, verdictReason: fallback.verdictReason, category: null, findings: fallback.findings, safeguardEvidence: "not_reproduced" };
+                        evidenceOutcome = "EXISTING_BEHAVIOUR_VERIFIED";
+                        lastPatches = (lastPatches || []).filter((p) => agentTestRe.test(String(p.relativePath || "")));
+                        lastProjectResults = reruns.map((y) => ({ root: y.x.rootRel, ecosystem: y.x.g.marker, buildSkipped: true, buildStatus: "NOT_APPLICABLE", testCommand: y.cmd, testExitCode: y.b.code, status: y.b.ok ? "PASSED" : "FAILED", newTests: y.x.g.tests, note: "Tests only, on the unchanged application code." }))
+                          .concat([{ root: ".", ecosystem: "review", testCommand: "AgnaGo review (tests only)", testExitCode: 0, status: "EXISTING_BEHAVIOUR_VERIFIED", note: fallback.guidance }]);
+                        buildExitCode = 0;
+                        testExitCode = 0;
+                        status = "FAILED";
+                        failureOutput = `EXISTING_BEHAVIOUR_VERIFIED: ${fallback.verdictReason}\nDelivered: ${lastPatches.map((p) => p.relativePath).join(", ")} (tests only; no application change).`.slice(0, 6000);
+                        progress("existing behaviour verified: delivering tests only, no application change (not an implementation PASS)");
+                        break;
+                      }
+                      restoreAppChanges(backup);
+                      if (fallback) progress(`tests-only verification not accepted: ${fallback.verdictReason}`);
                     }
                   }
                   if (allOk) {
