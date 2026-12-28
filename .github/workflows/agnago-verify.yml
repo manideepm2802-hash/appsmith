@@ -81,11 +81,701 @@ jobs:
           pathlib.Path(".agnago-actions/evidence.json").write_text(json.dumps(ev, indent=2), encoding="utf-8")
           PY
 
-      - name: Setup Node (if package.json or e2e/package.json)
-        if: hashFiles('package.json', 'e2e/package.json') != ''
+      - name: Resolve toolchains and commands (generated from registry/ecosystems.json)
+        id: agnago_toolchains
+        env:
+          AGNAGO_RESOLVER_MAIN: '1'
+        run: |
+          node - <<'AGNAGO_RESOLVER_JS'
+          'use strict';
+          /**
+           * AgnaGo toolchain resolver. Plain CommonJS with no dependencies: the server and offline tests load it
+           * with require(), and the materialized verify workflow inlines it so it runs on the customer's own runner.
+           *
+           * It never refuses a repository because of its language. It reports what it found (ecosystems, version
+           * pins, commands and where each came from) or the exact missing piece.
+           */
+          const fs = require('fs');
+          const path = require('path');
+
+          const SKIP_DIRS = new Set(['.git', 'node_modules', 'vendor', 'dist', 'build', 'target', '.venv', 'venv', '__pycache__', '.gradle', '.idea', 'out', 'bin', 'obj', '.dart_tool', 'Pods', '_build', 'deps', '.agnago-actions']);
+          const MAX_DEPTH = 4;
+          const TEST_WORD = /(^|[\s/:._-])(test|tests|pytest|spec|rspec|ctest|phpunit|check)([\s:._-]|$)/i;
+          const BUILD_WORD = /(^|[\s/:._-])(build|compile|package|assemble)([\s:._-]|$)/i;
+          const INSTALL_WORD = /(^|[\s/:._-])(install|ci|restore|deps\.get|fetch|sync|bundle|get)([\s:._-]|$)/i;
+
+          function listFiles(root, depth, rel, out) {
+            out = out || [];
+            rel = rel || '';
+            depth = depth || 0;
+            let entries = [];
+            try {
+              entries = fs.readdirSync(path.join(root, rel), { withFileTypes: true });
+            } catch (e) {
+              return out;
+            }
+            for (const e of entries) {
+              const p = rel ? rel + '/' + e.name : e.name;
+              if (e.isDirectory()) {
+                if (/\.(xcodeproj|xcworkspace)$/.test(e.name)) out.push(p);
+                else if (!SKIP_DIRS.has(e.name) && depth < MAX_DEPTH) listFiles(root, depth + 1, p, out);
+              } else out.push(p);
+            }
+            return out;
+          }
+
+          function fsReader(root) {
+            return (rel) => {
+              try {
+                return fs.readFileSync(path.join(root, rel), 'utf8');
+              } catch (e) {
+                return null;
+              }
+            };
+          }
+
+          const dirOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '.');
+          const baseOf = (p) => (p.includes('/') ? p.slice(p.lastIndexOf('/') + 1) : p);
+          const join = (dir, f) => (dir === '.' ? f : dir + '/' + f);
+
+          function markerMatches(marker, name) {
+            if (marker.startsWith('*')) return name.endsWith(marker.slice(1));
+            return name === marker;
+          }
+
+          /** Every directory that holds a known marker becomes a project; one directory can hold several ecosystems. */
+          function detectProjects(files, read, registry) {
+            const byDir = new Map();
+            for (const f of files) {
+              const dir = dirOf(f);
+              const name = baseOf(f);
+              for (const eco of registry.ecosystems) {
+                if (!eco.markers.some((m) => markerMatches(m, name))) continue;
+                if (eco.contentMarkers && eco.contentMarkers.length) {
+                  const ok = eco.contentMarkers.some((c) => {
+                    const text = read(join(dir, c.file));
+                    return text != null && new RegExp(c.pattern).test(text);
+                  });
+                  if (!ok) continue;
+                }
+                if (!byDir.has(dir)) byDir.set(dir, new Map());
+                const m = byDir.get(dir);
+                if (!m.has(eco.id)) m.set(eco.id, []);
+                m.get(eco.id).push(name);
+              }
+            }
+            const order = new Map(registry.ecosystems.map((e, i) => [e.id, i]));
+            return [...byDir.entries()]
+              .sort((a, b) => (a[0] === '.' ? -1 : b[0] === '.' ? 1 : a[0].localeCompare(b[0])))
+              .map(([root, m]) => ({
+                root,
+                ecosystems: [...m.entries()]
+                  .sort((a, b) => order.get(a[0]) - order.get(b[0]))
+                  .map(([id, markers]) => ({ id, markers: [...new Set(markers)] })),
+              }));
+          }
+
+          function getPath(obj, dotted) {
+            return dotted.split('.').reduce((o, k) => (o && typeof o === 'object' ? o[k] : undefined), obj);
+          }
+
+          const SAFE_VERSION = /^[A-Za-z0-9][A-Za-z0-9.*^~<>=|_+:/ -]{0,63}$/;
+
+          /**
+           * Resolution order: the first version file the repository has wins; otherwise the registry default (stable/LTS).
+           * A pinned version is never overridden: if it cannot be read, the result carries an error and the plan is BLOCKED.
+           */
+          function resolveVersion(eco, read, dir) {
+            for (const vf of eco.versionFiles || []) {
+              const text = read(join(dir, vf.file));
+              if (text == null) continue;
+              let value = null;
+              if (vf.kind === 'plain') {
+                value = text.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith('#')) || null;
+                if (!value) return { value: null, source: join(dir, vf.file), pinned: true, error: `${join(dir, vf.file)} exists but contains no version` };
+              }
+              else if (vf.kind === 'json') {
+                try {
+                  const v = getPath(JSON.parse(text), vf.path || '');
+                  value = typeof v === 'string' || typeof v === 'number' ? String(v) : null;
+                } catch (e) {
+                  value = null;
+                }
+              } else if (vf.kind === 'tool-versions') {
+                const line = text.split(/\r?\n/).find((l) => l.trim().split(/\s+/)[0] === vf.key);
+                value = line ? line.trim().split(/\s+/)[1] || null : null;
+              } else if (vf.kind === 'regex') {
+                const m = new RegExp(vf.pattern, 'm').exec(text);
+                value = m ? m[1] : null;
+              }
+              if (value) {
+                value = String(value).trim().replace(/^v(?=\d)/, '');
+                let constraint;
+                if (/^[\^~<>=]/.test(value) && /^[\^~<>=0-9., |*x-]+$/.test(value)) {
+                  // Setup actions need a version, not a range: use the lowest version the constraint allows.
+                  const m = /\d+(?:\.\d+)*/.exec(value);
+                  if (m) {
+                    constraint = value;
+                    value = m[0];
+                  }
+                }
+                if (!SAFE_VERSION.test(value)) {
+                  return { value: null, source: join(dir, vf.file), pinned: true, error: `${join(dir, vf.file)} pins a version AgnaGo cannot read (${JSON.stringify(value.slice(0, 40))})` };
+                }
+                if (eco.aliases && eco.aliases[value]) return { value: eco.aliases[value], source: join(dir, vf.file), pinned: true, alias: value };
+                return constraint ? { value, source: join(dir, vf.file), pinned: true, constraint } : { value, source: join(dir, vf.file), pinned: true };
+              }
+            }
+            if (!eco.defaultVersion) return { value: null, source: 'runner default', pinned: false, fallback: true, note: 'No pin and no registry default: the runner image toolchain is used as-is.' };
+            return { value: eco.defaultVersion, source: 'registry default', pinned: false };
+          }
+
+          /** EOL warning for a resolved version (cycle prefix match). The repository is never changed; an upgrade story is only suggested. */
+          function eolStatus(eco, version, now) {
+            if (!version || !version.value || !eco.eol) return null;
+            const v = String(version.value).replace(/^[^0-9]*/, '');
+            const today = (now || new Date()).toISOString().slice(0, 10);
+            for (const [cycle, date] of Object.entries(eco.eol)) {
+              if ((v === cycle || v.startsWith(cycle + '.')) && date <= today) {
+                return {
+                  ecosystem: eco.id,
+                  version: version.value,
+                  source: version.source,
+                  eolDate: date,
+                  warning: `${eco.label} ${version.value} (from ${version.source}) reached end of life on ${date}. AgnaGo will not change it; you can add an optional upgrade story.`,
+                  upgradeStory: { title: `Upgrade ${eco.label} from ${version.value} to ${eco.defaultVersion}`, optional: true },
+                };
+              }
+            }
+            return null;
+          }
+
+          function pickConvention(list, read, dir) {
+            for (const c of list || []) {
+              if (!c.when || read(join(dir, c.when)) != null) return c.command;
+            }
+            return null;
+          }
+
+          function ciCommands(files, read, root) {
+            const out = [];
+            const ciFiles = files.filter((f) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(f) || f === '.gitlab-ci.yml' || f === '.circleci/config.yml' || f === 'azure-pipelines.yml' || f === 'Jenkinsfile');
+            for (const f of ciFiles) {
+              if (/agnago/i.test(f)) continue;
+              const lines = (read(f) || '').split(/\r?\n/);
+              let inRun = false;
+              let runIndent = 0;
+              lines.forEach((raw, i) => {
+                const line = raw.replace(/\t/g, '  ');
+                const indent = line.length - line.trimStart().length;
+                const t = line.trim();
+                const single = /^-?\s*run:\s*(.+)$/.exec(t);
+                if (single && !/^[|>]/.test(single[1])) {
+                  out.push({ command: single[1].replace(/^["']|["']$/g, ''), file: f, line: i + 1 });
+                  inRun = false;
+                  return;
+                }
+                if (/^-?\s*run:\s*[|>]-?\s*$/.test(t) || /^-?\s*script:\s*$/.test(t)) {
+                  inRun = true;
+                  runIndent = indent;
+                  return;
+                }
+                if (inRun) {
+                  if (t && indent <= runIndent) inRun = false;
+                  else if (t && !t.startsWith('#')) out.push({ command: t.replace(/^-\s+/, ''), file: f, line: i + 1 });
+                }
+              });
+            }
+            if (root === '.') return out;
+            return out.filter((c) => c.command.includes(root));
+          }
+
+          function makefileCommands(read, dir) {
+            const file = join(dir, 'Makefile');
+            const text = read(file);
+            if (text == null) return [];
+            const out = [];
+            text.split(/\r?\n/).forEach((l, i) => {
+              const m = /^([A-Za-z0-9_.-]+)\s*:(?!=)/.exec(l);
+              if (m) out.push({ command: 'make ' + m[1], target: m[1], file, line: i + 1 });
+            });
+            return out;
+          }
+
+          function manifestCommands(read, dir, ecoIds) {
+            const out = { install: null, build: null, test: null };
+            const pkgFile = join(dir, 'package.json');
+            const pkgText = read(pkgFile);
+            if (pkgText != null) {
+              try {
+                const pkg = JSON.parse(pkgText);
+                const scripts = pkg.scripts || {};
+                const pm = ecoIds.includes('bun') ? 'bun' : read(join(dir, 'pnpm-lock.yaml')) != null ? 'pnpm' : read(join(dir, 'yarn.lock')) != null ? 'yarn' : 'npm';
+                if (typeof scripts.test === 'string' && scripts.test.trim() && !/no test specified/i.test(scripts.test)) out.test = { command: pm === 'npm' ? 'npm test' : pm + ' run test', file: pkgFile };
+                if (typeof scripts.build === 'string' && scripts.build.trim()) out.build = { command: pm + ' run build', file: pkgFile };
+              } catch (e) {
+                /* unreadable manifest: fall through to conventions */
+              }
+            }
+            const composerFile = join(dir, 'composer.json');
+            const composer = read(composerFile);
+            if (composer != null && !out.test) {
+              try {
+                if (JSON.parse(composer).scripts && JSON.parse(composer).scripts.test) out.test = { command: 'composer test', file: composerFile };
+              } catch (e) {
+                /* ignore */
+              }
+            }
+            const denoFile = ['deno.json', 'deno.jsonc'].map((f) => join(dir, f)).find((f) => read(f) != null);
+            if (denoFile && !out.test) {
+              try {
+                const d = JSON.parse(read(denoFile).replace(/^\s*\/\/.*$/gm, ''));
+                if (d.tasks && d.tasks.test) out.test = { command: 'deno task test', file: denoFile };
+                if (d.tasks && d.tasks.build) out.build = { command: 'deno task build', file: denoFile };
+              } catch (e) {
+                /* ignore */
+              }
+            }
+            if (!out.test && read(join(dir, 'tox.ini')) != null) out.test = { command: 'pip install tox && tox', file: join(dir, 'tox.ini') };
+            if (!out.test && read(join(dir, 'noxfile.py')) != null) out.test = { command: 'pip install nox && nox', file: join(dir, 'noxfile.py') };
+            return out;
+          }
+
+          const KNOWN_TOOL = /^(npm|pnpm|yarn|bun|deno|npx|node|python3?|pytest|pip|poetry|uv|tox|nox|go|cargo|mvn|\.\/mvnw|gradle|\.\/gradlew|sbt|dotnet|bundle|rake|rspec|composer|php|vendor\/bin\/\w+|mix|rebar3|dart|flutter|swift|xcodebuild|cmake|ctest|meson|make|stack|cabal|zig|Rscript|R|prove|cpanm|lein|clojure|opam|dune|julia)\b/;
+
+          function readmeCommands(files, read, dir) {
+            const out = [];
+            for (const name of ['README.md', 'CONTRIBUTING.md', 'README.rst', 'README']) {
+              const file = join(dir, name);
+              const text = read(file);
+              if (text == null) continue;
+              let inBlock = false;
+              text.split(/\r?\n/).forEach((raw, i) => {
+                const t = raw.trim();
+                if (/^```/.test(t)) {
+                  inBlock = !inBlock;
+                  return;
+                }
+                if (!inBlock) return;
+                const cmd = t.replace(/^\$\s+/, '');
+                if (KNOWN_TOOL.test(cmd)) out.push({ command: cmd, file, line: i + 1 });
+              });
+            }
+            return out;
+          }
+
+          /**
+           * Discovery order: CI files, then the Makefile; then manifests; then README/CONTRIBUTING; then registry conventions.
+           * Every command carries its source so it can be shown, confirmed once and recorded in evidence.
+           */
+          function discoverCommands(files, read, registry, project) {
+            const ecos = project.ecosystems.map((e) => registry.ecosystems.find((r) => r.id === e.id)).filter(Boolean);
+            const dir = project.root;
+            const result = { install: null, build: null, test: null };
+            const checked = [];
+            const take = (kind, source, cand) => {
+              if (!result[kind] && cand) result[kind] = Object.assign({ source }, cand);
+            };
+            const isTest = (c) => TEST_WORD.test(c.command) && !INSTALL_WORD.test(c.command.split(/\s+/)[1] || '');
+            const isBuild = (c) => BUILD_WORD.test(c.command) && !TEST_WORD.test(c.command);
+            const isInstall = (c) => INSTALL_WORD.test(c.command) && !TEST_WORD.test(c.command) && KNOWN_TOOL.test(c.command);
+
+            checked.push('CI files');
+            const ci = ciCommands(files, read, dir);
+            take('test', 'ci', ci.find(isTest));
+            take('build', 'ci', ci.find(isBuild));
+            take('install', 'ci', ci.find(isInstall));
+
+            checked.push('Makefile');
+            const mk = makefileCommands(read, dir);
+            const target = (re) => mk.find((t) => re.test(t.target));
+            take('test', 'makefile', target(/^(test|tests|check)$/));
+            take('build', 'makefile', target(/^(build|all|compile)$/));
+            take('install', 'makefile', target(/^(install|deps|setup|bootstrap)$/));
+
+            checked.push('manifests');
+            const man = manifestCommands(read, dir, ecos.map((e) => e.id));
+            for (const k of ['install', 'build', 'test']) take(k, 'manifest', man[k]);
+
+            checked.push('README/CONTRIBUTING');
+            const rd = readmeCommands(files, read, dir);
+            take('test', 'readme', rd.find(isTest));
+            take('build', 'readme', rd.find(isBuild));
+
+            checked.push('registry conventions');
+            for (const eco of ecos) {
+              for (const k of ['install', 'build', 'test']) {
+                const c = pickConvention(eco[k], read, dir);
+                take(k, 'convention', c && { command: c, file: 'registry/ecosystems.json#' + eco.id });
+              }
+            }
+            return { commands: result, checked };
+          }
+
+          /** Full plan for a repository. Status is READY_TO_CONFIRM or BLOCKED with the exact missing piece; never a language refusal. */
+          function planRepository(files, read, registry, opts) {
+            const now = opts && opts.now ? new Date(opts.now) : new Date();
+            const detected = detectProjects(files, read, registry);
+            // No recognised manifest: CI, Makefile or README commands alone still make a plan (toolchain = runner default).
+            if (!detected.length) {
+              const probe = discoverCommands(files, read, registry, { root: '.', ecosystems: [] });
+              if (probe.commands.test || probe.commands.build) detected.push({ root: '.', ecosystems: [] });
+            }
+            const projects = detected.map((p) => {
+              const discovered = discoverCommands(files, read, registry, p);
+              return Object.assign({}, p, {
+                ecosystems: p.ecosystems.map((e) => {
+                  const eco = registry.ecosystems.find((r) => r.id === e.id);
+                  return Object.assign({}, e, { label: eco.label, status: eco.status, version: resolveVersion(eco, read, p.root), runner: eco.runner, runnerCostMultiplier: eco.runnerCostMultiplier });
+                }),
+                commands: discovered.commands,
+                checked: discovered.checked,
+              });
+            });
+            const workspaces = detectWorkspaces(files, read);
+            const warnings = [];
+            const runners = new Set();
+            for (const p of projects) for (const e of p.ecosystems) if (e.runnerCostMultiplier > 1) runners.add(e.runner + ':' + e.runnerCostMultiplier);
+            for (const r of runners) {
+              const [runner, mult] = r.split(':');
+              warnings.push(`${runner} runners use GitHub Actions minutes at ${mult}x the Linux rate on your account.`);
+            }
+            const eolWarnings = [];
+            const versionErrors = [];
+            for (const p of projects) {
+              for (const e of p.ecosystems) {
+                if (e.version.error) versionErrors.push(`${e.label}: ${e.version.error}`);
+                const eol = eolStatus(registry.ecosystems.find((r) => r.id === e.id), e.version, now);
+                if (eol && !eolWarnings.some((w) => w.ecosystem === eol.ecosystem && w.version === eol.version)) eolWarnings.push(eol);
+              }
+            }
+            for (const w of eolWarnings) warnings.push(w.warning);
+            const primary = projects[0] || null;
+            let status = 'READY_TO_CONFIRM';
+            let missing = null;
+            if (versionErrors.length) {
+              status = 'BLOCKED';
+              missing = `Could not resolve a pinned toolchain version: ${versionErrors.join('; ')}. Fix the version file; AgnaGo never overrides a pinned version.`;
+            } else if (!primary) {
+              status = 'BLOCKED';
+              missing = 'No build or test setup was recognised (checked CI files, Makefile, manifests, README/CONTRIBUTING and registry conventions). Tell AgnaGo the install, build and test commands once, or ask AgnaGo to learn this stack.';
+            } else if (!primary.commands.test) {
+              status = 'BLOCKED';
+              const firstEco = primary.ecosystems[0] && registry.ecosystems.find((e) => e.id === primary.ecosystems[0].id);
+              missing = `No test command found for ${primary.root === '.' ? 'the repository root' : primary.root} (checked ${primary.checked.join(', ')}). Confirm a test command, let AgnaGo add tests with ${(firstEco && firstEco.standardTestFramework) || 'the standard framework'}, or use a black-box check.`;
+            }
+            return { schema: 'agnago.toolchainPlan.v1', status, missing, projects, workspaces, warnings, eolWarnings };
+          }
+
+          function detectWorkspaces(files, read) {
+            const out = [];
+            const pkg = read('package.json');
+            if (pkg) {
+              try {
+                const w = JSON.parse(pkg).workspaces;
+                const globs = Array.isArray(w) ? w : w && Array.isArray(w.packages) ? w.packages : null;
+                if (globs) out.push({ tool: 'npm/yarn workspaces', file: 'package.json', members: globs });
+              } catch (e) {
+                /* ignore */
+              }
+            }
+            const pnpm = read('pnpm-workspace.yaml');
+            if (pnpm) out.push({ tool: 'pnpm workspace', file: 'pnpm-workspace.yaml', members: (pnpm.match(/^\s*-\s*['"]?([^'"\n]+)['"]?/gm) || []).map((l) => l.replace(/^\s*-\s*['"]?|['"]?$/g, '')) });
+            const gowork = read('go.work');
+            if (gowork) out.push({ tool: 'go workspace', file: 'go.work', members: (gowork.match(/^\s*(?:use\s+)?\.\/?[^\s()]*/gm) || []).map((s) => s.replace(/^\s*(use\s+)?/, '')).filter((s) => s.startsWith('.')) });
+            const cargo = read('Cargo.toml');
+            if (cargo && /^\[workspace\]/m.test(cargo)) {
+              const m = /members\s*=\s*\[([^\]]*)\]/m.exec(cargo);
+              out.push({ tool: 'cargo workspace', file: 'Cargo.toml', members: m ? m[1].split(',').map((s) => s.trim().replace(/^"|"$/g, '')).filter(Boolean) : [] });
+            }
+            for (const f of ['settings.gradle', 'settings.gradle.kts']) {
+              const s = read(f);
+              if (s && /include\s*\(?/.test(s)) out.push({ tool: 'gradle multi-project', file: f, members: (s.match(/["']:?([\w:-]+)["']/g) || []).map((x) => x.replace(/["':]/g, '')) });
+            }
+            for (const [f, tool] of [['lerna.json', 'lerna'], ['nx.json', 'nx'], ['turbo.json', 'turborepo']]) if (read(f) != null) out.push({ tool, file: f, members: [] });
+            return out;
+          }
+
+          function main() {
+            const root = process.cwd();
+            const registry = JSON.parse(process.env.AGNAGO_REGISTRY_JSON || 'null') || EMBEDDED_REGISTRY;
+            const plan = planRepository(listFiles(root), fsReader(root), registry);
+            const outFile = process.env.GITHUB_OUTPUT;
+            const lines = [];
+            const safe = (id) => id.replace(/[^a-z0-9]/g, '_');
+            const needed = new Map();
+            for (const p of plan.projects) for (const e of p.ecosystems) if (!needed.has(e.id) && !e.version.error) needed.set(e.id, e.version);
+            for (const [id, version] of needed) {
+              lines.push(`${safe(id)}_needed=true`);
+              lines.push(`${safe(id)}_version=${String(version.value == null ? '' : version.value).replace(/[\r\n]/g, '')}`);
+              lines.push(`${safe(id)}_pinned=${version.pinned ? 'true' : 'false'}`);
+            }
+            const primary = plan.projects[0];
+            for (const k of ['install', 'build', 'test']) {
+              const c = primary && primary.commands[k];
+              lines.push(`${k}_cmd=${c ? c.command.replace(/[\r\n]/g, ' ') : ''}`);
+              lines.push(`${k}_source=${c ? c.source : ''}`);
+            }
+            lines.push(`project_root=${primary ? primary.root : '.'}`);
+            lines.push(`plan_status=${plan.status}`);
+            if (outFile) fs.appendFileSync(outFile, lines.join('\n') + '\n');
+            fs.mkdirSync('.agnago-actions', { recursive: true });
+            fs.writeFileSync('.agnago-actions/toolchains.json', JSON.stringify(plan, null, 2));
+            console.log(`[agnago] toolchain plan: ${plan.status}; ecosystems: ${[...needed.keys()].join(', ') || 'none'}`);
+            for (const w of plan.warnings) console.log(`[agnago] warning: ${w}`);
+          }
+
+          const EMBEDDED_REGISTRY = {"schema":"agnago.ecosystems.v1","updatedAt":"2026-12-24","ecosystems":[{"id":"bun","label":"Bun (JavaScript/TypeScript)","status":"EXPERIMENTAL","markers":["bun.lockb","bun.lock","bunfig.toml"],"versionFiles":[{"file":".bun-version","kind":"plain"},{"file":"package.json","kind":"regex","pattern":"\"packageManager\"\\s*:\\s*\"bun@([0-9][0-9.]*)\""}],"setup":{"uses":"oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6","ref":"v2","versionInput":"bun-version"},"defaultVersion":"latest","install":[{"command":"bun install --frozen-lockfile"}],"build":[],"test":[{"command":"bun test"}],"standardTestFramework":"bun test","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"bun"},{"id":"deno","label":"Deno","status":"EXPERIMENTAL","markers":["deno.json","deno.jsonc","deno.lock"],"versionFiles":[{"file":".dvmrc","kind":"plain"},{"file":".tool-versions","kind":"tool-versions","key":"deno"}],"setup":{"uses":"denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed","ref":"v2","versionInput":"deno-version"},"defaultVersion":"v2.x","install":[],"build":[],"test":[{"command":"deno test -A"}],"standardTestFramework":"deno test","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"deno"},{"id":"node","label":"JavaScript / TypeScript (Node.js)","status":"EXPERIMENTAL","markers":["package.json"],"versionFiles":[{"file":".nvmrc","kind":"plain"},{"file":".node-version","kind":"plain"},{"file":".tool-versions","kind":"tool-versions","key":"nodejs"},{"file":"package.json","kind":"json","path":"engines.node"}],"setup":{"uses":"actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020","ref":"v4","versionInput":"node-version"},"defaultVersion":"lts/*","aliases":{"lts":"lts/*","latest":"node","current":"node"},"eol":{"16":"2023-09-11","18":"2025-04-30","20":"2026-04-30"},"install":[{"when":"pnpm-lock.yaml","command":"corepack enable && pnpm install --frozen-lockfile"},{"when":"yarn.lock","command":"corepack enable && yarn install --frozen-lockfile"},{"when":"package-lock.json","command":"npm ci"},{"command":"npm install --no-audit --no-fund"}],"build":[],"test":[{"command":"npm test"}],"standardTestFramework":"node --test","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"nodejs"},{"id":"python","label":"Python","status":"EXPERIMENTAL","markers":["pyproject.toml","requirements.txt","setup.py","setup.cfg","Pipfile","uv.lock","poetry.lock"],"versionFiles":[{"file":".python-version","kind":"plain"},{"file":".tool-versions","kind":"tool-versions","key":"python"},{"file":"runtime.txt","kind":"regex","pattern":"python-([0-9][0-9.]*)"},{"file":"pyproject.toml","kind":"regex","pattern":"requires-python\\s*=\\s*[\"'][>=~^ ]*([0-9]+\\.[0-9]+)"}],"setup":{"uses":"actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065","ref":"v5","versionInput":"python-version"},"defaultVersion":"3.x","eol":{"3.7":"2023-06-27","3.8":"2024-10-07","3.9":"2025-10-31"},"install":[{"when":"uv.lock","command":"pip install uv && uv sync"},{"when":"poetry.lock","command":"pip install poetry && poetry install --no-interaction"},{"when":"Pipfile.lock","command":"pip install pipenv && pipenv install --dev --deploy"},{"when":"requirements.txt","command":"pip install -r requirements.txt"},{"when":"pyproject.toml","command":"pip install -e ."}],"build":[],"test":[{"command":"python -m pytest"}],"standardTestFramework":"pytest","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"python"},{"id":"go","label":"Go","status":"EXPERIMENTAL","markers":["go.mod","go.work"],"versionFiles":[{"file":".go-version","kind":"plain"},{"file":".tool-versions","kind":"tool-versions","key":"golang"},{"file":"go.mod","kind":"regex","pattern":"(?:^|\\n)go\\s+([0-9][0-9.]*)"}],"setup":{"uses":"actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff","ref":"v5","versionInput":"go-version"},"defaultVersion":"stable","aliases":{"latest":"stable"},"install":[{"command":"go mod download"}],"build":[{"command":"go build ./..."}],"test":[{"command":"go test ./..."}],"standardTestFramework":"go test","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"go"},{"id":"rust","label":"Rust","status":"EXPERIMENTAL","markers":["Cargo.toml"],"versionFiles":[{"file":"rust-toolchain.toml","kind":"regex","pattern":"channel\\s*=\\s*\"([^\"]+)\""},{"file":"rust-toolchain","kind":"plain"},{"file":"Cargo.toml","kind":"regex","pattern":"rust-version\\s*=\\s*\"([0-9][0-9.]*)\""}],"setup":{"uses":"dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1","ref":"stable","versionInput":"toolchain"},"defaultVersion":"stable","install":[{"command":"cargo fetch"}],"build":[{"command":"cargo build"}],"test":[{"command":"cargo test"}],"standardTestFramework":"cargo test","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"rust"},{"id":"java-maven","label":"Java / Kotlin (Maven)","status":"EXPERIMENTAL","markers":["pom.xml"],"versionFiles":[{"file":".java-version","kind":"plain"},{"file":".tool-versions","kind":"tool-versions","key":"java"},{"file":"pom.xml","kind":"regex","pattern":"<(?:maven\\.compiler\\.release|java\\.version|maven\\.compiler\\.source)>([0-9]+)<"}],"setup":{"uses":"actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3","ref":"v4","versionInput":"java-version","with":{"distribution":"temurin","cache":"maven"}},"defaultVersion":"21","install":[],"build":[{"when":"mvnw","command":"./mvnw -B -DskipTests package"},{"command":"mvn -B -DskipTests package"}],"test":[{"when":"mvnw","command":"./mvnw -B test"},{"command":"mvn -B test"}],"standardTestFramework":"JUnit 5","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"eclipse-temurin"},{"id":"gradle","label":"Java / Kotlin / Android (Gradle)","status":"EXPERIMENTAL","markers":["build.gradle","build.gradle.kts","settings.gradle","settings.gradle.kts"],"versionFiles":[{"file":".java-version","kind":"plain"},{"file":".tool-versions","kind":"tool-versions","key":"java"},{"file":"build.gradle.kts","kind":"regex","pattern":"JavaLanguageVersion\\.of\\(([0-9]+)\\)"},{"file":"build.gradle","kind":"regex","pattern":"JavaLanguageVersion\\.of\\(([0-9]+)\\)"}],"setup":{"uses":"actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3","ref":"v4","versionInput":"java-version","with":{"distribution":"temurin","cache":"gradle"}},"defaultVersion":"21","install":[],"build":[{"when":"gradlew","command":"./gradlew build -x test"},{"command":"gradle build -x test"}],"test":[{"when":"gradlew","command":"./gradlew test"},{"command":"gradle test"}],"standardTestFramework":"JUnit 5","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"eclipse-temurin"},{"id":"scala-sbt","label":"Scala (sbt)","status":"EXPERIMENTAL","markers":["build.sbt"],"versionFiles":[{"file":".java-version","kind":"plain"}],"setup":{"uses":"coursier/setup-action@039f736548afa5411c1382f40a5bd9c2d30e0383","ref":"v1","versionInput":null,"with":{"jvm":"temurin:21","apps":"sbt"}},"defaultVersion":"temurin:21","install":[],"build":[{"command":"sbt compile"}],"test":[{"command":"sbt test"}],"standardTestFramework":"ScalaTest / MUnit","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"eclipse-temurin"},{"id":"dotnet","label":"C# / F# (.NET)","status":"EXPERIMENTAL","markers":["*.sln","*.csproj","*.fsproj","global.json","Directory.Build.props"],"versionFiles":[{"file":"global.json","kind":"json","path":"sdk.version"}],"setup":{"uses":"actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9","ref":"v4","versionInput":"dotnet-version"},"defaultVersion":"8.0.x","eol":{"6.0":"2024-11-12","7.0":"2024-05-14"},"install":[{"command":"dotnet restore"}],"build":[{"command":"dotnet build --no-restore"}],"test":[{"command":"dotnet test --no-restore"}],"standardTestFramework":"xUnit","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"dotnet"},{"id":"dotnet-framework","label":".NET Framework (Windows only)","status":"EXPERIMENTAL","markers":["packages.config","*.vbproj"],"versionFiles":[],"setup":{"uses":"microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce","ref":"v2","versionInput":null},"defaultVersion":"latest","install":[{"command":"nuget restore"}],"build":[{"command":"msbuild /p:Configuration=Release"}],"test":[{"command":"vstest.console.exe **\\bin\\Release\\*Tests.dll"}],"standardTestFramework":"MSTest / NUnit","runner":"windows-latest","runnerCostMultiplier":2,"verifiedRepos":[],"feed":"dotnetfx"},{"id":"ruby","label":"Ruby","status":"EXPERIMENTAL","markers":["Gemfile","*.gemspec"],"versionFiles":[{"file":".ruby-version","kind":"plain"},{"file":".tool-versions","kind":"tool-versions","key":"ruby"},{"file":"Gemfile","kind":"regex","pattern":"^\\s*ruby\\s+[\"']([0-9][0-9.]*)[\"']"}],"setup":{"uses":"ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973","ref":"v1","versionInput":"ruby-version","with":{"bundler-cache":"true"}},"defaultVersion":"3.3","eol":{"3.0":"2024-04-23","3.1":"2025-03-31"},"install":[{"command":"bundle install"}],"build":[],"test":[{"when":".rspec","command":"bundle exec rspec"},{"when":"Rakefile","command":"bundle exec rake test"},{"command":"bundle exec rspec"}],"standardTestFramework":"RSpec / Minitest","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"ruby"},{"id":"php","label":"PHP","status":"EXPERIMENTAL","markers":["composer.json"],"versionFiles":[{"file":".php-version","kind":"plain"},{"file":".tool-versions","kind":"tool-versions","key":"php"},{"file":"composer.json","kind":"json","path":"require.php"}],"setup":{"uses":"shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a","ref":"v2","versionInput":"php-version","with":{"tools":"composer"}},"defaultVersion":"8.3","eol":{"7.4":"2022-11-28","8.0":"2023-11-26","8.1":"2025-12-31"},"install":[{"command":"composer install --no-interaction --prefer-dist"}],"build":[],"test":[{"when":"phpunit.xml","command":"vendor/bin/phpunit"},{"when":"phpunit.xml.dist","command":"vendor/bin/phpunit"},{"command":"composer test"}],"standardTestFramework":"PHPUnit","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"php"},{"id":"elixir","label":"Elixir","status":"EXPERIMENTAL","markers":["mix.exs"],"versionFiles":[{"file":".tool-versions","kind":"tool-versions","key":"elixir"},{"file":"mix.exs","kind":"regex","pattern":"elixir:\\s*\"~>\\s*([0-9][0-9.]*)\""}],"setup":{"uses":"erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124","ref":"v1","versionInput":"elixir-version","with":{"otp-version":"27"}},"defaultVersion":"1.17","install":[{"command":"mix deps.get"}],"build":[{"command":"mix compile"}],"test":[{"command":"mix test"}],"standardTestFramework":"ExUnit","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"elixir"},{"id":"erlang","label":"Erlang (rebar3)","status":"EXPERIMENTAL","markers":["rebar.config"],"versionFiles":[{"file":".tool-versions","kind":"tool-versions","key":"erlang"}],"setup":{"uses":"erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124","ref":"v1","versionInput":"otp-version","with":{"rebar3-version":"3"}},"defaultVersion":"27","install":[],"build":[{"command":"rebar3 compile"}],"test":[{"command":"rebar3 eunit"}],"standardTestFramework":"EUnit","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"erlang"},{"id":"flutter","label":"Flutter","status":"EXPERIMENTAL","markers":["pubspec.yaml"],"contentMarkers":[{"file":"pubspec.yaml","pattern":"(?:^|\\n)\\s+sdk:\\s*flutter"}],"versionFiles":[{"file":".fvmrc","kind":"json","path":"flutter"}],"setup":{"uses":"subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc","ref":"v2","versionInput":"flutter-version","with":{"channel":"stable"}},"defaultVersion":"stable","install":[{"command":"flutter pub get"}],"build":[],"test":[{"command":"flutter test"}],"standardTestFramework":"flutter_test","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[]},{"id":"dart","label":"Dart","status":"EXPERIMENTAL","markers":["pubspec.yaml"],"versionFiles":[{"file":"pubspec.yaml","kind":"regex","pattern":"sdk:\\s*[\"']?[>=^ ]*([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)"}],"setup":{"uses":"dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91","ref":"v1","versionInput":"sdk"},"defaultVersion":"stable","install":[{"command":"dart pub get"}],"build":[],"test":[{"command":"dart test"}],"standardTestFramework":"package:test","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[]},{"id":"swift","label":"Swift (Swift Package Manager)","status":"EXPERIMENTAL","markers":["Package.swift"],"versionFiles":[{"file":".swift-version","kind":"plain"},{"file":"Package.swift","kind":"regex","pattern":"swift-tools-version:\\s*([0-9][0-9.]*)"}],"setup":{"uses":"swift-actions/setup-swift@7ca6abe6b3b0e8b5421b88be48feee39cbf52c6a","ref":"v2","versionInput":"swift-version"},"defaultVersion":"6.0","install":[{"command":"swift package resolve"}],"build":[{"command":"swift build"}],"test":[{"command":"swift test"}],"standardTestFramework":"XCTest / Swift Testing","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[]},{"id":"apple-xcode","label":"iOS / macOS apps (Xcode)","status":"EXPERIMENTAL","markers":["*.xcodeproj","*.xcworkspace"],"versionFiles":[{"file":".xcode-version","kind":"plain"}],"setup":null,"defaultVersion":"runner default","install":[{"when":"Podfile","command":"pod install"}],"build":[{"command":"xcodebuild build -quiet"}],"test":[{"command":"xcodebuild test -quiet"}],"standardTestFramework":"XCTest","runner":"macos-latest","runnerCostMultiplier":10,"verifiedRepos":[]},{"id":"c-cpp","label":"C / C++ (CMake)","status":"EXPERIMENTAL","markers":["CMakeLists.txt","meson.build"],"versionFiles":[],"setup":null,"defaultVersion":"runner default","install":[],"build":[{"when":"meson.build","command":"meson setup build && meson compile -C build"},{"command":"cmake -S . -B build && cmake --build build"}],"test":[{"when":"meson.build","command":"meson test -C build"},{"command":"ctest --test-dir build --output-on-failure"}],"standardTestFramework":"CTest / GoogleTest","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[]},{"id":"haskell","label":"Haskell","status":"EXPERIMENTAL","markers":["stack.yaml","cabal.project","*.cabal"],"versionFiles":[{"file":".tool-versions","kind":"tool-versions","key":"ghc"}],"setup":{"uses":"haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426","ref":"v2","versionInput":"ghc-version","with":{"enable-stack":"true"}},"defaultVersion":"9.8","install":[],"build":[{"when":"stack.yaml","command":"stack build"},{"command":"cabal build all"}],"test":[{"when":"stack.yaml","command":"stack test"},{"command":"cabal test all"}],"standardTestFramework":"Hspec","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"ghc"},{"id":"zig","label":"Zig","status":"EXPERIMENTAL","markers":["build.zig"],"versionFiles":[{"file":".tool-versions","kind":"tool-versions","key":"zig"},{"file":"build.zig.zon","kind":"regex","pattern":"minimum_zig_version\\s*=\\s*\"([0-9][0-9.]*)\""}],"setup":{"uses":"mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29","ref":"v2","versionInput":"version"},"defaultVersion":"0.13.0","install":[],"build":[{"command":"zig build"}],"test":[{"command":"zig build test"}],"standardTestFramework":"zig test","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[]},{"id":"r","label":"R","status":"EXPERIMENTAL","markers":["DESCRIPTION","renv.lock"],"versionFiles":[{"file":"renv.lock","kind":"json","path":"R.Version"}],"setup":{"uses":"r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a","ref":"v2","versionInput":"r-version"},"defaultVersion":"release","install":[{"when":"renv.lock","command":"Rscript -e 'install.packages(\"renv\"); renv::restore()'"},{"command":"Rscript -e 'install.packages(\"remotes\"); remotes::install_deps(dependencies = TRUE)'"}],"build":[],"test":[{"command":"Rscript -e 'testthat::test_local()'"}],"standardTestFramework":"testthat","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[]},{"id":"perl","label":"Perl","status":"EXPERIMENTAL","markers":["cpanfile","Makefile.PL","Build.PL"],"versionFiles":[{"file":".perl-version","kind":"plain"}],"setup":{"uses":"shogo82148/actions-setup-perl@5ea674d4659deeadfc66a192e90a239404c012f2","ref":"v1","versionInput":"perl-version"},"defaultVersion":"5.40","install":[{"command":"cpanm --installdeps --notest ."}],"build":[],"test":[{"command":"prove -lr t"}],"standardTestFramework":"Test::More","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"perl"},{"id":"clojure","label":"Clojure","status":"EXPERIMENTAL","markers":["deps.edn","project.clj"],"versionFiles":[],"setup":{"uses":"DeLaGuardo/setup-clojure@94d767dbb80ae5c637d0f1ad70b75fa2b00495cd","ref":"13.0","versionInput":null,"with":{"cli":"latest","lein":"latest"}},"defaultVersion":"latest","install":[],"build":[],"test":[{"when":"project.clj","command":"lein test"},{"command":"clojure -X:test"}],"standardTestFramework":"clojure.test","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[]},{"id":"ocaml","label":"OCaml (dune)","status":"EXPERIMENTAL","markers":["dune-project","*.opam"],"versionFiles":[{"file":".tool-versions","kind":"tool-versions","key":"ocaml"}],"setup":{"uses":"ocaml/setup-ocaml@ff66428f72b64472e749b22e0ad4dded4b2ddca6","ref":"v3","versionInput":"ocaml-compiler"},"defaultVersion":"5","install":[{"command":"opam install . --deps-only --with-test -y"}],"build":[{"command":"opam exec -- dune build"}],"test":[{"command":"opam exec -- dune test"}],"standardTestFramework":"Alcotest","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[]},{"id":"julia","label":"Julia","status":"EXPERIMENTAL","markers":["Project.toml"],"contentMarkers":[{"file":"Project.toml","pattern":"uuid\\s*="}],"versionFiles":[{"file":"Project.toml","kind":"regex","pattern":"(?:^|\\n)julia\\s*=\\s*\"[\\^~>= ]*([0-9][0-9.]*)\""}],"setup":{"uses":"julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9","ref":"v2","versionInput":"version"},"defaultVersion":"1","install":[{"command":"julia --project -e 'using Pkg; Pkg.instantiate()'"}],"build":[],"test":[{"command":"julia --project -e 'using Pkg; Pkg.test()'"}],"standardTestFramework":"Test (stdlib)","runner":"ubuntu-latest","runnerCostMultiplier":1,"verifiedRepos":[],"feed":"julia"}]};
+
+          module.exports = { listFiles, fsReader, detectProjects, resolveVersion, eolStatus, discoverCommands, detectWorkspaces, planRepository, main };
+
+          if (process.env.AGNAGO_RESOLVER_MAIN === '1') main();
+          AGNAGO_RESOLVER_JS
+
+      - name: Set up Bun (JavaScript/TypeScript)
+        id: setup_bun
+        if: steps.agnago_toolchains.outputs.bun_needed == 'true'
+        continue-on-error: true
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ steps.agnago_toolchains.outputs.bun_version }}
+
+      - name: Set up Deno
+        id: setup_deno
+        if: steps.agnago_toolchains.outputs.deno_needed == 'true'
+        continue-on-error: true
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
+        with:
+          deno-version: ${{ steps.agnago_toolchains.outputs.deno_version }}
+
+      - name: Set up JavaScript / TypeScript (Node.js)
+        id: setup_node
+        if: steps.agnago_toolchains.outputs.node_needed == 'true'
+        continue-on-error: true
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '20'
+          node-version: ${{ steps.agnago_toolchains.outputs.node_version }}
+
+      - name: Set up Python
+        id: setup_python
+        if: steps.agnago_toolchains.outputs.python_needed == 'true'
+        continue-on-error: true
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ steps.agnago_toolchains.outputs.python_version }}
+
+      - name: Set up Go
+        id: setup_go
+        if: steps.agnago_toolchains.outputs.go_needed == 'true'
+        continue-on-error: true
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ steps.agnago_toolchains.outputs.go_version }}
+
+      - name: Set up Rust
+        id: setup_rust
+        if: steps.agnago_toolchains.outputs.rust_needed == 'true'
+        continue-on-error: true
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ steps.agnago_toolchains.outputs.rust_version }}
+
+      - name: Set up Java / Kotlin (Maven)
+        id: setup_java_maven
+        if: steps.agnago_toolchains.outputs.java_maven_needed == 'true'
+        continue-on-error: true
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          java-version: ${{ steps.agnago_toolchains.outputs.java_maven_version }}
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Set up Java / Kotlin / Android (Gradle)
+        id: setup_gradle
+        if: steps.agnago_toolchains.outputs.gradle_needed == 'true'
+        continue-on-error: true
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          java-version: ${{ steps.agnago_toolchains.outputs.gradle_version }}
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - name: Set up Scala (sbt)
+        id: setup_scala_sbt
+        if: steps.agnago_toolchains.outputs.scala_sbt_needed == 'true'
+        continue-on-error: true
+        uses: coursier/setup-action@039f736548afa5411c1382f40a5bd9c2d30e0383 # v1
+        with:
+          jvm: 'temurin:21'
+          apps: 'sbt'
+
+      - name: Set up C# / F# (.NET)
+        id: setup_dotnet
+        if: steps.agnago_toolchains.outputs.dotnet_needed == 'true'
+        continue-on-error: true
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: ${{ steps.agnago_toolchains.outputs.dotnet_version }}
+
+      - name: Set up .NET Framework (Windows only)
+        id: setup_dotnet_framework
+        if: steps.agnago_toolchains.outputs.dotnet_framework_needed == 'true'
+        continue-on-error: true
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+
+      - name: Set up Ruby
+        id: setup_ruby
+        if: steps.agnago_toolchains.outputs.ruby_needed == 'true'
+        continue-on-error: true
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        with:
+          ruby-version: ${{ steps.agnago_toolchains.outputs.ruby_version }}
+          bundler-cache: 'true'
+
+      - name: Set up PHP
+        id: setup_php
+        if: steps.agnago_toolchains.outputs.php_needed == 'true'
+        continue-on-error: true
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2
+        with:
+          php-version: ${{ steps.agnago_toolchains.outputs.php_version }}
+          tools: 'composer'
+
+      - name: Set up Elixir
+        id: setup_elixir
+        if: steps.agnago_toolchains.outputs.elixir_needed == 'true'
+        continue-on-error: true
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          elixir-version: ${{ steps.agnago_toolchains.outputs.elixir_version }}
+          otp-version: '27'
+
+      - name: Set up Erlang (rebar3)
+        id: setup_erlang
+        if: steps.agnago_toolchains.outputs.erlang_needed == 'true'
+        continue-on-error: true
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          otp-version: ${{ steps.agnago_toolchains.outputs.erlang_version }}
+          rebar3-version: '3'
+
+      - name: Set up Flutter
+        id: setup_flutter
+        if: steps.agnago_toolchains.outputs.flutter_needed == 'true'
+        continue-on-error: true
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          flutter-version: ${{ steps.agnago_toolchains.outputs.flutter_version }}
+          channel: 'stable'
+
+      - name: Set up Dart
+        id: setup_dart
+        if: steps.agnago_toolchains.outputs.dart_needed == 'true'
+        continue-on-error: true
+        uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1
+        with:
+          sdk: ${{ steps.agnago_toolchains.outputs.dart_version }}
+
+      - name: Set up Swift (Swift Package Manager)
+        id: setup_swift
+        if: steps.agnago_toolchains.outputs.swift_needed == 'true'
+        continue-on-error: true
+        uses: swift-actions/setup-swift@7ca6abe6b3b0e8b5421b88be48feee39cbf52c6a # v2
+        with:
+          swift-version: ${{ steps.agnago_toolchains.outputs.swift_version }}
+
+      - name: Set up Haskell
+        id: setup_haskell
+        if: steps.agnago_toolchains.outputs.haskell_needed == 'true'
+        continue-on-error: true
+        uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2
+        with:
+          ghc-version: ${{ steps.agnago_toolchains.outputs.haskell_version }}
+          enable-stack: 'true'
+
+      - name: Set up Zig
+        id: setup_zig
+        if: steps.agnago_toolchains.outputs.zig_needed == 'true'
+        continue-on-error: true
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ steps.agnago_toolchains.outputs.zig_version }}
+
+      - name: Set up R
+        id: setup_r
+        if: steps.agnago_toolchains.outputs.r_needed == 'true'
+        continue-on-error: true
+        uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2
+        with:
+          r-version: ${{ steps.agnago_toolchains.outputs.r_version }}
+
+      - name: Set up Perl
+        id: setup_perl
+        if: steps.agnago_toolchains.outputs.perl_needed == 'true'
+        continue-on-error: true
+        uses: shogo82148/actions-setup-perl@5ea674d4659deeadfc66a192e90a239404c012f2 # v1
+        with:
+          perl-version: ${{ steps.agnago_toolchains.outputs.perl_version }}
+
+      - name: Set up Clojure
+        id: setup_clojure
+        if: steps.agnago_toolchains.outputs.clojure_needed == 'true'
+        continue-on-error: true
+        uses: DeLaGuardo/setup-clojure@94d767dbb80ae5c637d0f1ad70b75fa2b00495cd # 13.0
+        with:
+          cli: 'latest'
+          lein: 'latest'
+
+      - name: Set up OCaml (dune)
+        id: setup_ocaml
+        if: steps.agnago_toolchains.outputs.ocaml_needed == 'true'
+        continue-on-error: true
+        uses: ocaml/setup-ocaml@ff66428f72b64472e749b22e0ad4dded4b2ddca6 # v3
+        with:
+          ocaml-compiler: ${{ steps.agnago_toolchains.outputs.ocaml_version }}
+
+      - name: Set up Julia
+        id: setup_julia
+        if: steps.agnago_toolchains.outputs.julia_needed == 'true'
+        continue-on-error: true
+        uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9 # v2
+        with:
+          version: ${{ steps.agnago_toolchains.outputs.julia_version }}
+
+      - name: Record toolchain outcome (pinned install failure = BLOCKED; unpinned failure = runner default with a note)
+        if: always()
+        env:
+          AGNAGO_SETUP_OUTCOMES: '{"bun":"${{ steps.setup_bun.outcome }}","deno":"${{ steps.setup_deno.outcome }}","node":"${{ steps.setup_node.outcome }}","python":"${{ steps.setup_python.outcome }}","go":"${{ steps.setup_go.outcome }}","rust":"${{ steps.setup_rust.outcome }}","java_maven":"${{ steps.setup_java_maven.outcome }}","gradle":"${{ steps.setup_gradle.outcome }}","scala_sbt":"${{ steps.setup_scala_sbt.outcome }}","dotnet":"${{ steps.setup_dotnet.outcome }}","dotnet_framework":"${{ steps.setup_dotnet_framework.outcome }}","ruby":"${{ steps.setup_ruby.outcome }}","php":"${{ steps.setup_php.outcome }}","elixir":"${{ steps.setup_elixir.outcome }}","erlang":"${{ steps.setup_erlang.outcome }}","flutter":"${{ steps.setup_flutter.outcome }}","dart":"${{ steps.setup_dart.outcome }}","swift":"${{ steps.setup_swift.outcome }}","haskell":"${{ steps.setup_haskell.outcome }}","zig":"${{ steps.setup_zig.outcome }}","r":"${{ steps.setup_r.outcome }}","perl":"${{ steps.setup_perl.outcome }}","clojure":"${{ steps.setup_clojure.outcome }}","ocaml":"${{ steps.setup_ocaml.outcome }}","julia":"${{ steps.setup_julia.outcome }}"}'
+        run: |
+          python3 - <<'AGNAGO_OUTCOME_PY'
+          import json, os, pathlib, re
+          p = pathlib.Path(".agnago-actions/toolchains.json")
+          plan = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {"projects": []}
+          outcomes = json.loads(os.environ.get("AGNAGO_SETUP_OUTCOMES") or "{}")
+          rows, blocked, notes, seen = [], [], [], set()
+          for proj in plan.get("projects", []):
+              for e in proj.get("ecosystems", []):
+                  if e["id"] in seen:
+                      continue
+                  seen.add(e["id"])
+                  v = e.get("version") or {}
+                  key = re.sub(r"[^a-z0-9]", "_", e["id"])
+                  setup = outcomes.get(key, "no-setup-action") or "skipped"
+                  row = {"ecosystem": e["id"], "label": e.get("label"), "version": v.get("value"), "source": v.get("source"), "pinned": bool(v.get("pinned")), "setup": setup}
+                  if v.get("error"):
+                      blocked.append(e.get("label", e["id"]) + ": " + v["error"])
+                  elif setup == "failure" and v.get("pinned"):
+                      blocked.append(f"{e.get('label')} {v.get('value')} pinned in {v.get('source')} could not be installed")
+                  elif setup == "failure":
+                      row["fallback"] = "runner default"
+                      notes.append(f"{e.get('label')} {v.get('value')} (unpinned) could not be installed; the runner default toolchain was used")
+                  rows.append(row)
+          out = {"schema": "agnago.toolchainOutcome.v1", "toolchains": rows, "blocked": blocked, "notes": notes}
+          pathlib.Path(".agnago-actions").mkdir(exist_ok=True)
+          pathlib.Path(".agnago-actions/toolchain-outcome.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+          print("[agnago] toolchain outcome:", "BLOCKED" if blocked else "ok", "; ".join(blocked + notes))
+          AGNAGO_OUTCOME_PY
+
 
       - name: Install Node deps
         if: hashFiles('package.json') != ''
@@ -125,6 +815,13 @@ jobs:
           AGNAGO_RUN_ID: ${{ inputs.agnago_run_id }}
           AGNAGO_REUSABLE_SHA: 714a1c3d38f1934e8f437577bb12d180612df073
           AGNAGO_EXEC_MODE: ${{ inputs.execution_mode }}
+          AGNAGO_INSTALL_CMD: ${{ steps.agnago_toolchains.outputs.install_cmd }}
+          AGNAGO_INSTALL_SOURCE: ${{ steps.agnago_toolchains.outputs.install_source }}
+          AGNAGO_BUILD_CMD: ${{ steps.agnago_toolchains.outputs.build_cmd }}
+          AGNAGO_BUILD_SOURCE: ${{ steps.agnago_toolchains.outputs.build_source }}
+          AGNAGO_TEST_CMD: ${{ steps.agnago_toolchains.outputs.test_cmd }}
+          AGNAGO_TEST_SOURCE: ${{ steps.agnago_toolchains.outputs.test_source }}
+          AGNAGO_PROJECT_ROOT: ${{ steps.agnago_toolchains.outputs.project_root }}
         run: |
           set -euo pipefail
           mkdir -p .agnago-actions/reports
@@ -179,6 +876,32 @@ jobs:
                   s = int(ms.group(1)) if ms else 0
               return t, p, f, s
 
+          def run_shell(command, cwd):
+              p = subprocess.run(command, shell=True, cwd=cwd or ".", text=True, encoding="utf-8", errors="replace", capture_output=True)
+              return p.returncode, (p.stdout or "") + "\n" + (p.stderr or "")
+
+          def parse_generic_counts(output_text):
+              clean = re.sub(r"\x1b\[[0-9;]*m", "", output_text or "")
+              t, p, f, s = parse_tap_counts(clean)
+              if t:
+                  return t, p, f, s, True
+              m = re.findall(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", clean)
+              if m:
+                  p = sum(int(x[0]) for x in m); f = sum(int(x[1]) for x in m); s = sum(int(x[2]) for x in m)
+                  return p + f + s, p, f, s, True
+              m = re.findall(r"Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)", clean)
+              if m:
+                  r = m[-1]; t = int(r[0]); f = int(r[1]) + int(r[2]); s = int(r[3])
+                  return t, t - f - s, f, s, True
+              m = re.search(r"Failed:\s*(\d+),\s*Passed:\s*(\d+),\s*Skipped:\s*(\d+),\s*Total:\s*(\d+)", clean)
+              if m:
+                  return int(m.group(4)), int(m.group(2)), int(m.group(1)), int(m.group(3)), True
+              mp = re.search(r"(\d+) passed", clean); mf = re.search(r"(\d+) failed", clean); ms = re.search(r"(\d+) skipped", clean)
+              if mp or mf:
+                  p = int(mp.group(1)) if mp else 0; f = int(mf.group(1)) if mf else 0; s = int(ms.group(1)) if ms else 0
+                  return p + f + s, p, f, s, True
+              return 0, 0, 0, 0, False
+
           def parse_playwright_json(json_path):
               if not json_path.exists():
                   return 0, 0, 0, 0
@@ -214,6 +937,12 @@ jobs:
                   except Exception:
                       pass
 
+          tc_path = pathlib.Path(".agnago-actions/toolchain-outcome.json")
+          toolchain_outcome = json.loads(tc_path.read_text(encoding="utf-8")) if tc_path.exists() else None
+          if toolchain_outcome:
+              evidence["toolchains"] = toolchain_outcome.get("toolchains", [])
+              evidence["toolchainNotes"] = toolchain_outcome.get("notes", [])
+
           flush_evidence()
 
           status = "PASS"
@@ -227,8 +956,43 @@ jobs:
 
           if exec_mode not in ("verify", "build_verify"):
               status, reason, exit_code = "BLOCKED", "INVALID_EXECUTION_MODE", 2
+          elif toolchain_outcome and toolchain_outcome.get("blocked"):
+              status, reason, exit_code = "BLOCKED", "TOOLCHAIN_RESOLVE_FAILED: " + "; ".join(toolchain_outcome["blocked"])[:500], 2
           elif not pkg.exists() and not e2e_pkg.exists():
-              status, reason, exit_code = "NOT_CONFIGURED", "NO_RECOGNIZED_TEST_RUNNER", 2
+              # Any language: commands come from the toolchain resolver (CI files, Makefile, manifests, README, registry conventions).
+              g_root = os.environ.get("AGNAGO_PROJECT_ROOT") or "."
+              g_test = (os.environ.get("AGNAGO_TEST_CMD") or "").strip()
+              if not g_test:
+                  status, reason, exit_code = "NOT_CONFIGURED", "NO_TEST_COMMAND_FOUND: checked CI files, Makefile, manifests, README/CONTRIBUTING and registry conventions", 2
+              else:
+                  for g_stage, g_key in (("install", "AGNAGO_INSTALL"), ("build", "AGNAGO_BUILD")):
+                      g_cmd = (os.environ.get(g_key + "_CMD") or "").strip()
+                      if not g_cmd:
+                          evidence["stages"][g_stage] = {"status": "NOT_APPLICABLE", "reason": "NO_COMMAND_FOUND"}
+                          continue
+                      if g_stage == "build" and exec_mode != "build_verify":
+                          continue
+                      g_rc, g_out = run_shell(g_cmd, g_root)
+                      evidence["stages"][g_stage] = {"status": "PASSED" if g_rc == 0 else "FAILED", "exitCode": g_rc, "command": g_cmd, "source": os.environ.get(g_key + "_SOURCE") or ""}
+                      flush_evidence()
+                      if g_rc != 0:
+                          status, reason, exit_code = "FAIL", g_stage.upper() + "_COMMAND_FAILED", g_rc
+                          break
+                  if status == "PASS":
+                      g_rc, g_out = run_shell(g_test, g_root)
+                      gt, gp, gf, gs, parsed = parse_generic_counts(g_out)
+                      if not parsed:
+                          gt, gp, gf = 1, (1 if g_rc == 0 else 0), (0 if g_rc == 0 else 1)
+                      elif gt == 0 and g_rc != 0:
+                          gt, gf = 1, 1
+                      total += gt
+                      passed += gp
+                      failed += gf
+                      skipped += gs
+                      evidence["stages"]["rootTests"] = {"status": "PASSED" if g_rc == 0 else "FAILED", "exitCode": g_rc, "command": g_test, "source": os.environ.get("AGNAGO_TEST_SOURCE") or "", "countsParsed": parsed, "total": gt, "passed": gp, "failed": gf, "skipped": gs}
+                      flush_evidence()
+                      if g_rc != 0:
+                          status, reason, exit_code = "FAIL", "ROOT_TEST_FAILED", g_rc
           else:
               pkg_data = json.loads(pkg.read_text(encoding="utf-8")) if pkg.exists() else {}
               scripts_dict = pkg_data.get("scripts") or {}
