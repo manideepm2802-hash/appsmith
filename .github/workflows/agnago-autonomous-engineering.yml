@@ -337,8 +337,10 @@ jobs:
               console.log(`[agnago +${Math.floor(secs / 60)}m${String(secs % 60).padStart(2, "0")}s] ${msg}`);
             }
 
-            async function fetchWithColdStartRetry(url, init, maxAttempts = 5, opts = {}) {
+            async function fetchWithColdStartRetry(url, init, maxAttempts = 12, opts = {}) {
               const timeoutMs = opts.timeoutMs || 90000;
+              const maxTotalWaitMs = opts.maxTotalWaitMs || 300000; // ~5 minutes for cold starts
+              const startedAt = Date.now();
               const refreshOidc = typeof opts.refreshOidc === "function" ? opts.refreshOidc : null;
               const label = String(url).split("/api/").pop();
               let lastRes = null;
@@ -362,17 +364,21 @@ jobs:
                       continue;
                     }
                   }
-                  if (res.status < 500 || i === maxAttempts) return res;
+                  const retryableStatus = res.status === 502 || res.status === 503 || res.status === 504 || res.status >= 500;
+                  if (!retryableStatus || i === maxAttempts) return res;
                   progress(`${label} returned HTTP ${res.status}`);
                 } catch (err) {
                   const timedOut = err && (err.name === "TimeoutError" || err.name === "AbortError");
                   progress(`${label} ${timedOut ? `timed out after ${Math.round(timeoutMs / 1000)}s` : `request error: ${String((err && err.message) || err)}`}`);
-                  if (i === maxAttempts) {
-                    if (timedOut) throw new Error(`Control plane ${label} did not respond within ${Math.round(timeoutMs / 1000)}s (${maxAttempts} attempts).`);
+                  if (i === maxAttempts || Date.now() - startedAt >= maxTotalWaitMs) {
+                    if (timedOut) throw new Error(`Control plane ${label} did not respond within ${Math.round(timeoutMs / 1000)}s (${i} attempts).`);
                     throw err;
                   }
                 }
-                await new Promise((r) => setTimeout(r, i * 3000));
+                const remainingMs = maxTotalWaitMs - (Date.now() - startedAt);
+                if (remainingMs <= 0) break;
+                const backoffMs = Math.min(30000, 5000 * Math.pow(2, i - 1), remainingMs);
+                await new Promise((r) => setTimeout(r, backoffMs));
               }
               return lastRes;
             }
