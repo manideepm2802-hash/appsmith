@@ -1070,6 +1070,9 @@ jobs:
                   }
                   const stageLabel = data.stage === "pre-test" ? "pre-test review" : "review";
                   progress(`${stageLabel} of attempt ${usedAttempt}: ${data.verdict}${data.category ? " / " + data.category : ""}; findings: ${(data.findings || []).map((f) => f.code).join(", ") || "none"}${data.stop ? "; stop: " + data.stopReason : ""}`);
+                  if (data.verdict !== "PASS" && failureOutput) {
+                    progress(`${stageLabel} failure excerpt (attempt ${usedAttempt}): ${String(failureOutput).replace(/\s+/g, " ").trim().slice(0, 600)}`);
+                  }
                   return data;
                 } catch (e) {
                   progress(`review unavailable: ${String((e && e.message) || e).slice(0, 200)}`);
