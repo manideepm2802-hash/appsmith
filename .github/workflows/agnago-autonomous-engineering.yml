@@ -820,7 +820,8 @@ jobs:
                   "--no-stream", "--yes-always", "--no-auto-commits", "--no-dirty-commits", "--no-gitignore",
                   "--no-check-update", "--analytics-disable", "--no-show-model-warnings", "--no-pretty",
                   "--no-fancy-input", "--no-suggest-shell-commands", "--no-detect-urls", "--no-restore-chat-history",
-                  "--map-tokens", String(process.env.AGNAGO_AGENT_MAP_TOKENS || "2048"),
+                  "--map-tokens", String(process.env.AGNAGO_AGENT_MAP_TOKENS || "1024"),
+                  "--max-chat-history-tokens", String(process.env.AGNAGO_AGENT_MAX_HISTORY_TOKENS || "4096"),
                   "--timeout", "300",
                   "--encoding", "utf-8",
                   "--chat-history-file", path.join(process.env.OUT_DIR, `agent-chat-${suffix}.md`),
@@ -1102,7 +1103,8 @@ jobs:
                 }
               }
               let executionLogs = "";
-              for (let attempt = 1; attempt <= 3; attempt++) {
+              const maxHealAttempts = Math.min(8, Math.max(1, Number(process.env.AGNAGO_SELF_HEAL_MAX_ATTEMPTS || 5) || 5));
+              for (let attempt = 1; attempt <= maxHealAttempts; attempt++) {
                 usedAttempt = attempt;
                 if (cancelled) {
                   status = "CANCELLED";
@@ -1198,7 +1200,7 @@ jobs:
                   status = "FAILED";
                   failureOutput = String((impl && (impl.error || impl.explanation)) || `Implement failed: ${implRes.status}`).slice(0, 2000);
                   // Retry once more on OIDC expiry with a brand-new token path.
-                  if (/OIDC token expired/i.test(failureOutput) && attempt < 2) {
+                  if (/OIDC token expired/i.test(failureOutput) && attempt < maxHealAttempts) {
                     failureOutput = `OIDC expired during implement — retrying with fresh token. Prior: ${failureOutput}`.slice(0, 2000);
                     continue;
                   }
