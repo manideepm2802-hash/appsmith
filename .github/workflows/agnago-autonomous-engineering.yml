@@ -337,6 +337,28 @@ jobs:
               console.log(`[agnago +${Math.floor(secs / 60)}m${String(secs % 60).padStart(2, "0")}s] ${msg}`);
             }
 
+            // WP-21a: Optional staged-pipeline reporter (non-breaking: no-op unless AGNAGO_STAGE_REPORT_TOKEN is set).
+            // Payload MUST match server/pipeline/stagedPipeline.ts parseRunnerStageReport() discriminated union:
+            // baseline | tests_first | implement | verify.
+            async function postStageResult(payload) {
+              const token = String(process.env.AGNAGO_STAGE_REPORT_TOKEN || "").trim();
+              const cp = String(process.env.CONTROL_PLANE_URL || "").replace(/\/+$/, "");
+              if (!token || !cp || !payload || typeof payload !== "object" || !payload.stage) return false;
+              const allowed = new Set(["baseline", "tests_first", "implement", "verify"]);
+              if (!allowed.has(String(payload.stage))) return false;
+              try {
+                const res = await fetch(`${cp}/api/github/actions/run-context/stages`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json", "x-agnago-run-token": token },
+                  body: JSON.stringify(payload),
+                  signal: AbortSignal.timeout(10000),
+                });
+                return res.ok;
+              } catch {
+                return false;
+              }
+            }
+
             async function fetchWithColdStartRetry(url, init, maxAttempts = 12, opts = {}) {
               const timeoutMs = opts.timeoutMs || 90000;
               const maxTotalWaitMs = opts.maxTotalWaitMs || 300000; // ~5 minutes for cold starts
